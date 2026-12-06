@@ -43,7 +43,8 @@ memento/
 │   │   ├── IMountPoint.java
 │   │   ├── Cached.java    # Marker interface for cached fns
 │   │   ├── CachedFn.java
-│   │   └── CachedMultiFn.java
+│   │   ├── CachedMultiFn.java
+│   │   └── WrappedFn.java
 │   ├── caffeine/          # Caffeine implementation
 │   │   ├── CaffeineCache_.java
 │   │   ├── Expiry.java
@@ -103,8 +104,8 @@ memento/
 | `memento.core` | Public API - all user-facing functions |
 | `memento.base` | Core abstractions, `ICache` wrapper fns, `no-cache`, `new-cache` multimethod |
 | `memento.config` | Configuration key constants and time units |
-| `memento.mount` | `TaggedMountPoint` and `UntaggedMountPoint` records, tag management |
-| `memento.caffeine` | `CaffeineCache` record implementing `ICache` |
+| `memento.mount` | `TaggedMountPoint` deftype and `UntaggedMountPoint` record, tag management |
+| `memento.caffeine` | Caffeine builder, `new-cache` / invalidation multimethods, and serialization helpers |
 | `memento.multi` | Registers tiered/consulting/daisy cache types |
 | `memento.ns-scan` | Auto-attach caches to annotated vars |
 
@@ -125,7 +126,7 @@ Clojure is used for:
 
 ### Primary: Caffeine (`:memento.core/caffeine`)
 - High-performance Java caching library
-- Supports: size limits, TTL, fade (access-based), weak/soft references, statistics
+- Supports: size limits, TTL, fade (access-based), soft references
 - Default cache type
 
 ### None (`:memento.core/none`)
@@ -158,8 +159,7 @@ Clojure is used for:
 ### Caffeine-specific (`memento.caffeine.config` / `mcc`)
 - `mcc/removal-listener` - Eviction callback
 - `mcc/weight<` / `mcc/kv-weight` - Weight-based eviction
-- `mcc/weak-values` / `mcc/soft-values` - Reference types
-- `mcc/stats` - Enable statistics
+- `mcc/soft-values` - Soft value references
 - `mcc/ticker` - Custom time source
 - `mcc/expiry` - Variable expiry
 
@@ -240,7 +240,8 @@ Clojure is used for:
 
 Run tests with:
 ```bash
-clj -X:test
+clj -T:build test     # Compiles Java sources and runs tests
+clj -X:test           # Runs tests (assumes Java is already compiled)
 ```
 
 Test coverage includes:

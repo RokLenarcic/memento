@@ -2,6 +2,7 @@ package memento.caffeine;
 
 import clojure.lang.ISeq;
 import clojure.lang.IPersistentSet;
+import clojure.lang.Util;
 import memento.base.CacheEntry;
 import memento.base.CacheKey;
 import memento.base.EntryMeta;
@@ -18,17 +19,41 @@ public final class SecondaryIndex {
 
     public static final SecondaryIndex INSTANCE = new SecondaryIndex();
 
-    private final ConcurrentHashMap<Object, Set<IndexEntry>> lookup = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<EquivKey, Set<IndexEntry>> lookup = new ConcurrentHashMap<>();
     private final ReferenceQueue<Object> evicted = new ReferenceQueue<>();
     private final InvalidationTimeline timeline = new InvalidationTimeline();
 
     private SecondaryIndex() {}
 
+    private static EquivKey lookupKey(Object id) {
+        return new EquivKey(id);
+    }
+
+    private static final class EquivKey {
+        private final Object id;
+        private final int hash;
+
+        private EquivKey(Object id) {
+            this.id = id;
+            this.hash = Util.hasheq(id);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return this == other || (other instanceof EquivKey && Util.equiv(id, ((EquivKey) other).id));
+        }
+    }
+
     void add(CaffeineCache_ cache, CacheKey key, CacheEntry entry) {
         ensureCleanerStarted();
         ISeq ids = entry.getSecIds().seq();
         while (ids != null) {
-            Object id = ids.first();
+            EquivKey id = lookupKey(ids.first());
             lookup.compute(id, (ignored, current) -> {
                 Set<IndexEntry> entries = current == null ? ConcurrentHashMap.newKeySet() : current;
                 entries.add(new IndexEntry(id, entries, cache, key, entry.getWriteEpoch(), evicted));
@@ -46,17 +71,13 @@ public final class SecondaryIndex {
         return timeline.invalidated(start, (Set<?>) object.getSecIds());
     }
 
-    public boolean isInvalid(InvalidationTimeline.Operation start, CacheEntry object) {
-        return timeline.invalidated(start, (Set<?>) object.getSecIds());
-    }
-
     public InvalidationTimeline.Invalidation startInvalidation(Iterable<?> ids) {
         return timeline.startInvalidation(ids);
     }
 
     public void invalidate(InvalidationTimeline.Invalidation invalidation) {
         for (Object id : invalidation.ids()) {
-            Set<IndexEntry> entries = lookup.remove(id);
+            Set<IndexEntry> entries = lookup.remove(lookupKey(id));
             if (entries != null) {
                 for (IndexEntry entry : entries) {
                     CaffeineCache_ cache = entry.cache();
@@ -89,7 +110,7 @@ public final class SecondaryIndex {
     void removeKeys(CaffeineCache_ cache, CacheKey key, CacheEntry entry) {
         ISeq ids = entry.getSecIds().seq();
         while (ids != null) {
-            Object id = ids.first();
+            EquivKey id = lookupKey(ids.first());
             lookup.computeIfPresent(id, (ignored, entries) -> {
                     entries.remove(new IndexEntry(id, entries, cache, key, entry.getWriteEpoch(), null));
                     return entries.isEmpty() ? null : entries;
@@ -99,14 +120,14 @@ public final class SecondaryIndex {
     }
 
     private final class IndexEntry {
-        private final Object id;
+        private final EquivKey id;
         private final Set<IndexEntry> home;
         private final WeakReference<CaffeineCache_> cache;
         private final WeakReference<CacheKey> key;
         private final int hash;
         private final long writeEpoch;
 
-        private IndexEntry(Object id, Set<IndexEntry> home, CaffeineCache_ cache, CacheKey key, long writeEpoch,
+        private IndexEntry(EquivKey id, Set<IndexEntry> home, CaffeineCache_ cache, CacheKey key, long writeEpoch,
                            ReferenceQueue<Object> queue) {
             this.id = id;
             this.home = home;
@@ -197,6 +218,8 @@ public final class SecondaryIndex {
                 ((TrackedReference<?>) evicted.remove()).delete();
             } catch (InterruptedException ignored) {
                 // Keep the process-wide cleaner alive.
+            } catch (Throwable ignored) {
+                // Keep the process-wide cleaner alive even if an individual entry cleanup fails.
             }
         }
     }

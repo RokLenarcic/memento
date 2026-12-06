@@ -1,5 +1,6 @@
 package memento.caffeine;
 
+import clojure.lang.Util;
 import memento.base.EntryMeta;
 import memento.base.InvalidationTimeline;
 import java.util.concurrent.CountDownLatch;
@@ -51,24 +52,27 @@ public class SpecialPromise {
         timelineStart = start;
     }
 
-    Object await(Object stackOverflowContext) throws Throwable {
+    Object await(Object stackOverflowContext) {
         if (thread != null && thread == Thread.currentThread()) {
             throw new StackOverflowError("Recursive load on key: " + stackOverflowContext);
         }
-        Object r;
-        if ((r = result) == null) {
-            d.await();
-            r = result;
+        if (d.getCount() != 0) {
+            try {
+                d.await();
+            } catch (InterruptedException e) {
+                throw Util.sneakyThrow(e);
+            }
         }
+        Object r = result;
         if (r instanceof AltResult) {
             Throwable x = ((AltResult) r).value;
             if (x == null) {
                 return null;
             } else {
-                throw x;
+                throw Util.sneakyThrow(x);
             }
         } else {
-            return r;
+            return r == null ? EntryMeta.absent : r;
         }
     }
 
@@ -95,7 +99,15 @@ public class SpecialPromise {
     }
 
     boolean deliverException(Throwable t) {
-        return RESULT.compareAndSet(this, null, new AltResult(t));
+        AltResult alt = new AltResult(t);
+        Object current;
+        do {
+            current = result;
+            if (current == EntryMeta.absent) {
+                return false;
+            }
+        } while (!RESULT.compareAndSet(this, current, alt));
+        return true;
     }
 
     /**
@@ -145,6 +157,7 @@ public class SpecialPromise {
     }
 
     void releaseResult() {
+        RESULT.compareAndSet(this, null, EntryMeta.absent);
         if (!STATE.compareAndSet(this, AVAILABLE, COMPLETE)) {
             while (state == INTERRUPTING) {
                 Thread.onSpinWait();

@@ -4,13 +4,15 @@
   {:author "Rok Lenarčič"}
   (:require [memento.base :as base]
             [memento.config :as config])
-  (:import (clojure.lang AFn ISeq MultiFn)
-           (memento.base ICache Segment)
-           (memento.mount Cached CachedFn CachedMultiFn IMountPoint)))
+  (:import (clojure.lang AFn ISeq MultiFn RestFn)
+           (memento.base EntryMeta ICache Segment)
+           (memento.mount Cached CachedFn CachedMultiFn IMountPoint WrappedFn)))
 
 (def ^:dynamic *caches* "Contains map of mount point to cache instance" {})
 (def tags "Map tag to mount-point" (atom {}))
 
+(derive ::conf ::config/conf)
+(derive config/bind-mode ::conf)
 (derive config/key-fn ::conf)
 (derive config/ret-fn ::conf)
 (derive config/seed ::conf)
@@ -30,7 +32,11 @@
 (defn dissoc-cache-tags
   "Remove Mount Point ref from tag index"
   [index ref]
-  (reduce-kv #(assoc %1 %2 (disj %3 ref)) {} index))
+  (reduce-kv (fn [acc k v]
+               (let [v' (disj v ref)]
+                 (if (empty? v') acc (assoc acc k v'))))
+             {}
+             index))
 
 (deftype TagsUnloader [cache-mount]
   Runnable
@@ -42,8 +48,8 @@
 (defrecord UntaggedMountPoint [^ICache cache ^Segment segment evt-handler]
   IMountPoint
   (asMap [this] (.asMap cache segment))
-  (cached [this args] (.cached cache segment args))
-  (ifCached [this args] (.ifCached cache segment args))
+  (cached [this args] (EntryMeta/unwrap (.cached cache segment args)))
+  (ifCached [this args] (EntryMeta/unwrap (.ifCached cache segment args)))
   (getTags [this] [])
   (handleEvent [this evt] (evt-handler this evt))
   (invalidate [this args] (.invalidate cache segment args))
@@ -52,11 +58,11 @@
   (addEntries [this args-to-vals] (.addEntries cache segment args-to-vals))
   (segment [this] segment))
 
-(defrecord TaggedMountPoint [tags ^Segment segment evt-handler]
+(deftype TaggedMountPoint [tags ^Segment segment evt-handler]
   IMountPoint
   (asMap [this] (.asMap ^ICache (*caches* this base/no-cache) segment))
-  (cached [this args] (.cached ^ICache (*caches* this base/no-cache) segment args))
-  (ifCached [this args] (.ifCached ^ICache (*caches* this base/no-cache) segment args))
+  (cached [this args] (EntryMeta/unwrap (.cached ^ICache (*caches* this base/no-cache) segment args)))
+  (ifCached [this args] (EntryMeta/unwrap (.ifCached ^ICache (*caches* this base/no-cache) segment args)))
   (getTags [this] tags)
   (handleEvent [this evt] (evt-handler this evt))
   (invalidate [this args] (.invalidate ^ICache (*caches* this base/no-cache) segment args))
@@ -71,35 +77,36 @@
 (defn reify-mount-conf
   "Transform user given mount-conf to a canonical form of a map."
   [mount-conf]
-  (if (map? mount-conf)
-    mount-conf
-    {config/tags ((if (sequential? mount-conf) vec vector) mount-conf)}))
+  (cond
+    (map? mount-conf) mount-conf
+    (nil? mount-conf) {}
+    :else {config/tags ((if (sequential? mount-conf) vec vector) mount-conf)}))
 
 (defn wrap-fn
   [f ret-fn ret-ex-fn]
-  (cond
-    (and ret-fn ret-ex-fn) (fn [& args]
-                             (try (ret-fn args (AFn/applyToHelper f args))
-                                  (catch Throwable t (throw (ret-ex-fn args t)))))
-    ret-fn (fn [& args] (ret-fn args (AFn/applyToHelper f args)))
-    ret-ex-fn (fn [& args]
-                (try (AFn/applyToHelper f args)
-                     (catch Throwable t (throw (ret-ex-fn args t)))))
-    :else f))
+  (if (or ret-fn ret-ex-fn)
+    (WrappedFn. f ret-fn ret-ex-fn)
+    f))
 
 (defn create-mount
   "Create mount record by specified map conf"
   [f cache mount-conf]
   (let [key-fn (or (config/key-fn mount-conf)
                    (when-let [base (config/key-fn* mount-conf)]
-                     (fn [args] (AFn/applyToHelper base (if (instance? ISeq args) args (seq args)))))
+                     (if (instance? RestFn base)
+                       (fn [args] (.applyTo ^RestFn base (if (instance? ISeq args) args (seq args))))
+                       (fn [args] (AFn/applyToHelper base (if (instance? ISeq args) args (seq args))))))
                    identity)
-        evt-fn (config/evt-fn mount-conf (fn [_ _] nil))
+        evt-fn (or (config/evt-fn mount-conf) (fn [_ _] nil))
         f* (wrap-fn f (config/ret-fn mount-conf) (config/ret-ex-fn mount-conf))
-        segment (Segment. f* key-fn (mount-conf config/id f) mount-conf)]
-    (if-let [t (config/tags mount-conf)]
-      (let [wrapped-t (if (sequential? t) t (vector t))
-            mp (->TaggedMountPoint wrapped-t segment evt-fn)]
+        segment (Segment. f* key-fn (or (config/id mount-conf) f) mount-conf)
+        raw-tags (config/tags mount-conf)
+        wrapped-t (cond
+                    (nil? raw-tags) nil
+                    (sequential? raw-tags) (when (seq raw-tags) (vec raw-tags))
+                    :else [raw-tags])]
+    (if wrapped-t
+      (let [mp (->TaggedMountPoint wrapped-t segment evt-fn)]
         (alter-var-root #'*caches* assoc mp cache)
         (swap! tags assoc-cache-tags wrapped-t mp)
         mp)
@@ -130,14 +137,51 @@
          (contains? conf config/fade) (assoc config/fade (config/fade conf)))])
     [conf {}]))
 
+(defn config-key?
+  "True if k is a Memento configuration key (either derived from :memento.config/conf
+  or a keyword in a memento.* namespace)."
+  [k]
+  (boolean
+    (or (isa? k ::config/conf)
+        (and (keyword? k)
+             (when-let [ns-name (namespace k)]
+               (or (= ns-name "memento")
+                   (.startsWith ns-name "memento.")))))))
+
 (defn meta-confs
-  "Returns [mount-conf cache-conf] from a map with config/cache and optional config/mount
-  keys (e.g. var meta). If config/mount is present, config/cache is used as cache conf as is,
-  otherwise config/cache is split into mount and cache conf."
+  "Returns [mount-conf cache-conf] extracted from a metadata map (e.g. var meta).
+
+  Memento config keys at the root are split via split-conf (shared keys like
+  key-fn, ret-fn, ret-ex-fn go to mount-conf; ttl/fade go to both). Non-Memento
+  metadata keys are ignored.
+
+  If :memento.core/cache is present, its value must be either an ICache instance
+  or a cache-configuration map whose entries all go directly into cache-conf."
   [m]
-  (if-let [mount-conf (config/mount m)]
-    [mount-conf (config/cache m)]
-    (split-conf (config/cache m))))
+  (let [conf (reduce-kv (fn [acc k v]
+                          (if (config-key? k) (assoc acc k v) acc))
+                        {}
+                        m)
+        has-cache? (contains? conf config/cache)
+        explicit-cache (config/cache conf)
+        [root-mount root-cache] (split-conf (dissoc conf config/cache))]
+    (cond
+      (not has-cache?)
+      [(or root-mount {}) (or root-cache {})]
+
+      (instance? ICache explicit-cache)
+      (do
+        (when (seq root-cache)
+          (throw (ex-info "Cannot combine an ICache instance in :memento.core/cache with cache configuration keys at metadata root"
+                          {:cache-keys (keys root-cache)})))
+        [(or root-mount {}) explicit-cache])
+
+      (map? explicit-cache)
+      [(or root-mount {}) (merge explicit-cache root-cache)]
+
+      :else
+      (throw (ex-info ":memento.core/cache must be an ICache instance or a cache configuration map"
+                      {:value explicit-cache})))))
 
 (def prim-tags "Type hints that produce primitive invoke interfaces." '#{long double})
 
@@ -168,14 +212,16 @@
                                      :new (create-mount (.getOriginalFn ^Cached fn-or-var) cache mount-conf)
                                      :keep (.getMp ^Cached fn-or-var)
                                      (:none :stack) (create-mount fn-or-var cache mount-conf))
-          reload-guard (when (and config/reload-guards? (config/tags mount-conf) (not= :keep stacking))
+          reload-guard (when (and config/reload-guards? (instance? TaggedMountPoint cache-mount) (not= :keep stacking))
                          (doto (Object.)
                            (IMountPoint/register (->TagsUnloader cache-mount))))
           f (case stacking
               :keep fn-or-var
               (:new :stack) (constructor reload-guard cache-mount (meta fn-or-var) (.getOriginalFn ^Cached fn-or-var))
               :none (constructor reload-guard cache-mount (meta fn-or-var) fn-or-var))]
-      (.addEntries (.getMp ^Cached f) (config/seed mount-conf {}))
+      (when-let [seed (config/seed mount-conf)]
+        (when (seq seed)
+          (.addEntries (.getMp ^Cached f) seed)))
       f)))
 
 (defn bind-var-fn

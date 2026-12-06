@@ -14,25 +14,35 @@
   "Base caffeine cache config with no size or time limits."
   {mc/type mc/caffeine})
 
+(def ^:private ms 1000000)
+
+(defn- with-ticker
+  "Returns [now-atom conf] with a deterministic nanosecond ticker."
+  [conf]
+  (let [now (atom 0)]
+    [now (assoc conf mcc/ticker #(deref now))]))
+
+(defn- advance-ms! [now millis]
+  (swap! now + (* millis ms)))
+
 ;; ---------------------------------------------------------------------------
 ;; Custom Expiry: TTL per entry
 ;; ---------------------------------------------------------------------------
 
 (deftest custom-expiry-ttl-test
   (testing "Each entry gets a TTL equal to its value (in seconds)"
-    (let [c (m/memo identity
-                    (assoc inf mcc/expiry
-                           (reify Expiry
-                             (ttl [_ _ _k v] v)
-                             (fade [_ _ _k _v]))))]
+    (let [[now conf] (with-ticker
+                       (assoc inf mcc/expiry
+                              (reify Expiry
+                                (ttl [_ _ _k v] v)
+                                (fade [_ _ _k _v]))))
+          c (m/memo identity conf)]
       (c 1)
       (c 2)
       (c 3)
-      ;; after 1.1s, entry with TTL=1s should be gone
-      (Thread/sleep 1100)
+      (advance-ms! now 1100)
       (is (= {'(2) 2 '(3) 3} (m/as-map c)))
-      ;; after another 1s, entry with TTL=2s should be gone
-      (Thread/sleep 1000)
+      (advance-ms! now 1000)
       (is (= {'(3) 3} (m/as-map c))))))
 
 ;; ---------------------------------------------------------------------------
@@ -41,37 +51,34 @@
 
 (deftest custom-expiry-fade-test
   (testing "Each entry gets a fade duration equal to its value (in seconds)"
-    (let [c (m/memo identity
-                    (assoc inf mcc/expiry
-                           (reify Expiry
-                             (ttl [_ _ _k _v])
-                             (fade [_ _ _k v] v))))]
+    (let [[now conf] (with-ticker
+                       (assoc inf mcc/expiry
+                              (reify Expiry
+                                (ttl [_ _ _k _v])
+                                (fade [_ _ _k v] v))))
+          c (m/memo identity conf)]
       (c 1)
       (c 2)
       (c 3)
-      (Thread/sleep 1100)
-      ;; entry 1 (fade=1s) expired, 2 and 3 still alive
+      (advance-ms! now 1100)
       (is (= {'(2) 2 '(3) 3} (m/as-map c)))))
 
   (testing "Accessing an entry resets its fade timer"
-    (let [c (m/memo identity
-                    (assoc inf mcc/expiry
-                           (reify Expiry
-                             (ttl [_ _ _k _v])
-                             (fade [_ _ _k v] v))))]
+    (let [[now conf] (with-ticker
+                       (assoc inf mcc/expiry
+                              (reify Expiry
+                                (ttl [_ _ _k _v])
+                                (fade [_ _ _k v] v))))
+          c (m/memo identity conf)]
       (c 1)
       (c 2)
-      ;; repeatedly access entry 1 to keep it alive past its 1s fade
-      (Thread/sleep 400)
-      (c 1) ; access resets fade timer
-      (Thread/sleep 400)
-      (c 1) ; access resets fade timer again
-      (Thread/sleep 400)
-      ;; entry 1 was accessed recently so fade hasn't elapsed
-      ;; entry 2 was never re-accessed but has a 2s fade, so 1.2s total is under 2s
+      (advance-ms! now 400)
+      (c 1)
+      (advance-ms! now 400)
+      (c 1)
+      (advance-ms! now 400)
       (is (= {'(1) 1 '(2) 2} (m/as-map c)))
-      ;; now let both expire
-      (Thread/sleep 2100)
+      (advance-ms! now 2100)
       (is (= {} (m/as-map c))))))
 
 ;; ---------------------------------------------------------------------------
@@ -80,16 +87,15 @@
 
 (deftest duration-format-test
   (testing "Expiry can return durations in [amount :unit] vector format"
-    (let [c (m/memo identity
-                    (assoc inf mcc/expiry
-                           (reify Expiry
-                             (ttl [_ _ _k v]
-                    ;; return TTL as milliseconds vector
-                               [(* v 1000) :ms])
-                             (fade [_ _ _k _v]))))]
-      (c 1) ; TTL = [1000 :ms] = 1 second
-      (c 2) ; TTL = [2000 :ms] = 2 seconds
-      (Thread/sleep 1100)
+    (let [[now conf] (with-ticker
+                       (assoc inf mcc/expiry
+                              (reify Expiry
+                                (ttl [_ _ _k v] [(* v 1000) :ms])
+                                (fade [_ _ _k _v]))))
+          c (m/memo identity conf)]
+      (c 1)
+      (c 2)
+      (advance-ms! now 1100)
       (is (= {'(2) 2} (m/as-map c))))))
 
 ;; ---------------------------------------------------------------------------
@@ -98,19 +104,18 @@
 
 (deftest fallback-to-cache-defaults-test
   (testing "When Expiry.ttl returns nil, cache-level TTL is used"
-    (let [c (m/memo identity
-                    (assoc inf
-                           mc/ttl 2 ; cache-level: 2 second TTL
-                           mcc/expiry
-                           (reify Expiry
-                             (ttl [_ _ _k _v] nil) ; always return nil -> fallback
-                             (fade [_ _ _k _v]))))]
+    (let [[now conf] (with-ticker
+                       (assoc inf
+                              mc/ttl 2
+                              mcc/expiry
+                              (reify Expiry
+                                (ttl [_ _ _k _v] nil)
+                                (fade [_ _ _k _v]))))
+          c (m/memo identity conf)]
       (c :a)
-      (Thread/sleep 1100)
-      ;; 2s TTL hasn't elapsed yet
+      (advance-ms! now 1100)
       (is (= {'(:a) :a} (m/as-map c)))
-      (Thread/sleep 1100)
-      ;; ~2.2s total, 2s TTL has elapsed
+      (advance-ms! now 1100)
       (is (= {} (m/as-map c))))))
 
 ;; ---------------------------------------------------------------------------
@@ -119,23 +124,20 @@
 
 (deftest mixed-custom-and-default-expiry-test
   (testing "Entries returning nil from ttl() use cache-level default"
-    (let [c (m/memo identity
-                    (assoc inf
-                           mc/ttl 3 ; cache-level: 3 second TTL
-                           mcc/expiry
-                           (reify Expiry
-                             (ttl [_ _ _k v]
-                    ;; only give a short TTL to value 1
-                               (when (= v 1) 1))
-                             (fade [_ _ _k _v]))))]
-      (c 1) ; custom TTL = 1s
-      (c 2) ; nil -> cache default = 3s
-      (c 3) ; nil -> cache default = 3s
-      (Thread/sleep 1100)
-      ;; entry 1 expired (1s TTL), entries 2 and 3 still have ~2s left
+    (let [[now conf] (with-ticker
+                       (assoc inf
+                              mc/ttl 3
+                              mcc/expiry
+                              (reify Expiry
+                                (ttl [_ _ _k v] (when (= v 1) 1))
+                                (fade [_ _ _k _v]))))
+          c (m/memo identity conf)]
+      (c 1)
+      (c 2)
+      (c 3)
+      (advance-ms! now 1100)
       (is (= {'(2) 2 '(3) 3} (m/as-map c)))
-      (Thread/sleep 2100)
-      ;; all expired now
+      (advance-ms! now 2100)
       (is (= {} (m/as-map c))))))
 
 ;; ---------------------------------------------------------------------------
@@ -144,24 +146,17 @@
 
 (deftest meta-expiry-ttl-test
   (testing "TTL is read from :memento.core/ttl metadata on the return value"
-    (let [c (m/memo
-             (fn [x] (with-meta {:val x} {mc/ttl (inc x)}))
-             (assoc inf mcc/expiry mcc/meta-expiry))]
-      (c 1) ; returns ^{mc/ttl 2} {:val 1}  -> 2s TTL
-      (c 2) ; returns ^{mc/ttl 3} {:val 2}  -> 3s TTL
-      (c 3) ; returns ^{mc/ttl 4} {:val 3}  -> 4s TTL
-      (Thread/sleep 1100)
-      ;; all still present (shortest is 2s)
-      (is (= {'(1) {:val 1} '(2) {:val 2} '(3) {:val 3}}
-             (m/as-map c)))
-      (Thread/sleep 1100)
-      ;; entry 1 expired (2s TTL)
-      (is (= {'(2) {:val 2} '(3) {:val 3}}
-             (m/as-map c)))
-      (Thread/sleep 1100)
-      ;; entry 2 expired (3s TTL)
-      (is (= {'(3) {:val 3}}
-             (m/as-map c))))))
+    (let [[now conf] (with-ticker (assoc inf mcc/expiry mcc/meta-expiry))
+          c (m/memo (fn [x] (with-meta {:val x} {mc/ttl (inc x)})) conf)]
+      (c 1)
+      (c 2)
+      (c 3)
+      (advance-ms! now 1100)
+      (is (= {'(1) {:val 1} '(2) {:val 2} '(3) {:val 3}} (m/as-map c)))
+      (advance-ms! now 1100)
+      (is (= {'(2) {:val 2} '(3) {:val 3}} (m/as-map c)))
+      (advance-ms! now 1100)
+      (is (= {'(3) {:val 3}} (m/as-map c))))))
 
 ;; ---------------------------------------------------------------------------
 ;; meta-expiry: fade from Clojure metadata
@@ -169,20 +164,15 @@
 
 (deftest meta-expiry-fade-test
   (testing "Fade is read from :memento.core/fade metadata on the return value"
-    (let [c (m/memo
-             (fn [x] (with-meta {:val x} {mc/fade (inc x)}))
-             (assoc inf mcc/expiry mcc/meta-expiry))]
-      (c 1) ; fade = 2s
-      (c 2) ; fade = 3s
-      (Thread/sleep 1100)
-      ;; access entry 1 to reset its fade timer
+    (let [[now conf] (with-ticker (assoc inf mcc/expiry mcc/meta-expiry))
+          c (m/memo (fn [x] (with-meta {:val x} {mc/fade (inc x)})) conf)]
       (c 1)
-      (Thread/sleep 1100)
-      ;; entry 1 was accessed ~1.1s ago, fade is 2s -> still alive
-      ;; entry 2: no access since creation ~2.2s ago, fade is 3s -> still alive
+      (c 2)
+      (advance-ms! now 1100)
+      (c 1)
+      (advance-ms! now 1100)
       (is (= {'(1) {:val 1} '(2) {:val 2}} (m/as-map c)))
-      (Thread/sleep 2100)
-      ;; both expired
+      (advance-ms! now 2100)
       (is (= {} (m/as-map c))))))
 
 ;; ---------------------------------------------------------------------------
@@ -191,38 +181,91 @@
 
 (deftest meta-expiry-ttl-and-fade-test
   (testing "Entry with both TTL and fade in metadata: TTL controls write expiry, fade controls read expiry"
-    (let [c (m/memo
-              (fn [x] (with-meta {:val x} {mc/ttl 6 mc/fade 2}))
-             (assoc inf mcc/expiry mcc/meta-expiry))]
+    (let [[now conf] (with-ticker (assoc inf mcc/expiry mcc/meta-expiry))
+          c (m/memo (fn [x] (with-meta {:val x} {mc/ttl 6 mc/fade 2})) conf)]
       (c 1)
-      ;; keep accessing to reset fade timer
-      (Thread/sleep 400)
+      (advance-ms! now 400)
       (c 1)
-      (Thread/sleep 400)
-      ;; fade is 2s and we accessed 0.4s ago, so still alive
+      (advance-ms! now 400)
       (is (= {'(1) {:val 1}} (m/as-map c)))
-      ;; stop accessing and let fade expire
-      (Thread/sleep 2100)
+      (advance-ms! now 2100)
       (is (= {} (m/as-map c))))))
 
 ;; ---------------------------------------------------------------------------
-;; meta-expiry: fallback for non-IObj values
+;; meta-expiry: fallback for non-IObj values and IObj values without metadata
 ;; ---------------------------------------------------------------------------
 
 (deftest meta-expiry-non-iobj-fallback-test
   (testing "When value doesn't support metadata, meta-expiry returns nil and cache default applies"
-    (let [c (m/memo
-             identity ; numbers don't support metadata
-             (assoc inf
-                    mc/ttl 1
-                    mcc/expiry mcc/meta-expiry))]
+    (let [[now conf] (with-ticker (assoc inf mc/ttl 1 mcc/expiry mcc/meta-expiry))
+          c (m/memo identity conf)]
       (c 42)
-      (Thread/sleep 600)
-      ;; still alive (1s default TTL)
+      (advance-ms! now 600)
       (is (= {'(42) 42} (m/as-map c)))
-      (Thread/sleep 600)
-      ;; expired by default TTL
+      (advance-ms! now 600)
       (is (= {} (m/as-map c))))))
+
+(deftest meta-expiry-iobj-without-meta-test
+  (testing "IObj values without metadata fall back to cache default without NPE or hanging"
+    (let [[now conf] (with-ticker (assoc inf mc/ttl 1 mcc/expiry mcc/meta-expiry))
+          c (m/memo identity conf)]
+      (is (= [{:val 1} [1 2] #{1}]
+             [(c {:val 1}) (c [1 2]) (c #{1})]))
+      (advance-ms! now 500)
+      (is (= {'({:val 1}) {:val 1} '([1 2]) [1 2] '(#{1}) #{1}}
+             (m/as-map c)))
+      (advance-ms! now 600)
+      (is (= {} (m/as-map c))))))
+
+(deftest expiry-receives-cache-conf-test
+  (let [seen-confs (atom [])
+        conf (assoc inf
+                    ::custom-opt :yes
+                    mcc/expiry
+                    (reify Expiry
+                      (ttl [_ c _k _v]
+                        (swap! seen-confs conj (:memento.variable-expiry-test/custom-opt c))
+                        10)
+                      (fade [_ c _k _v]
+                        (swap! seen-confs conj (:memento.variable-expiry-test/custom-opt c))
+                        nil)))
+        f (m/memo identity conf)]
+    (f 1)
+    (f 1)
+    (is (= [:yes :yes] @seen-confs))))
+
+(deftest expiry-exception-propagates-to-loader-and-joiner-test
+  (testing "an exception from Expiry during replace propagates instead of infinite-looping, and joiners wait for completion"
+    (let [boom (RuntimeException. "expiry failure")
+          started (promise)
+          release (promise)
+          in-expiry (promise)
+          release-expiry (promise)
+          c (m/memo
+             (fn [x]
+               (deliver started true)
+               @release
+               (m/with-sec-id {:val x} [:expiry-err x]))
+             (assoc inf mcc/expiry
+                    (reify Expiry
+                      (ttl [_ _ _k _v]
+                        (deliver in-expiry true)
+                        @release-expiry
+                        (throw boom))
+                      (fade [_ _ _k _v] nil))))
+          loader (future (try (c 1) (catch Throwable t t)))]
+      @started
+      (let [joiner (future (try (c 1) (catch Throwable t t)))]
+        (Thread/sleep 50)
+        (deliver release true)
+        @in-expiry
+        ;; While replace() is still executing Expiry.ttl (after deliver()), joiner must stay parked.
+        (is (= :waiting (deref joiner 100 :waiting)))
+        (deliver release-expiry true)
+        (is (= {:loader true :joiner true :map {}}
+               {:loader (identical? boom (deref loader 5000 :timeout))
+                :joiner (identical? boom (deref joiner 5000 :timeout))
+                :map (m/as-map c)}))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Interaction with do-not-cache
@@ -239,16 +282,14 @@
                  x))
              (assoc inf mcc/expiry
                     (reify Expiry
-                      (ttl [_ _ _k _v] 10) ; long TTL
+                      (ttl [_ _ _k _v] 10)
                       (fade [_ _ _k _v]))))]
-      (c 1) ; odd -> do-not-cache
-      (c 2) ; even -> cached
+      (c 1)
+      (c 2)
       (is (= {'(2) 2} (m/as-map c)))
-      ;; calling (c 1) again should invoke the function again
       (reset! call-count 0)
       (c 1)
       (is (= 1 @call-count))
-      ;; calling (c 2) should NOT invoke the function
       (reset! call-count 0)
       (c 2)
       (is (= 0 @call-count)))))
@@ -265,14 +306,13 @@
               {}
              (assoc inf mcc/expiry
                     (reify Expiry
-                      (ttl [_ _ _k _v] 30) ; long TTL so entries won't expire during test
+                      (ttl [_ _ _k _v] 30)
                       (fade [_ _ _k _v]))))]
       (c 1)
       (c 2)
       (c 3)
       (is (= {'(1) {:val 1} '(2) {:val 2} '(3) {:val 3}}
              (m/as-map c)))
-      ;; invalidate by tag
       (m/memo-clear-sec-id! [:my-tag 2])
       (is (= {'(1) {:val 1} '(3) {:val 3}}
              (m/as-map c))))))
@@ -294,7 +334,6 @@
                       (fade [_ _ _k _v]))))]
       (c 1 2)
       (c 3 4)
-      ;; the keys seen by Expiry should be the argument lists
       (is (= [[1 2] [3 4]] @seen-keys)))))
 
 ;; ---------------------------------------------------------------------------
@@ -315,7 +354,6 @@
                         10)
                       (fade [_ _ _k _v]))))]
       (c 5)
-      ;; key-fn transforms args, Expiry should see the transformed key
       (is (= [[5]] @seen-keys)))))
 
 ;; ---------------------------------------------------------------------------
@@ -326,27 +364,20 @@
 (deftest read-during-ttl-does-not-reset-expiry-test
   (testing "Cache read during per-entry TTL window does not extend expiry to cache-level default"
     (let [call-count (atom 0)
-          c (m/memo
-             (fn [x]
-               (swap! call-count inc)
-               x)
-             (assoc inf
-                    mc/ttl [1 :h]
-                    mcc/expiry
-                    (reify Expiry
-                      (ttl [_ _ _k v] (when (= v :short) [1 :s]))
-                      (fade [_ _ _k _v]))))]
-      ;; :short gets 1s TTL, :long gets 1h default
+          [now conf] (with-ticker
+                       (assoc inf
+                              mc/ttl [1 :h]
+                              mcc/expiry
+                              (reify Expiry
+                                (ttl [_ _ _k v] (when (= v :short) [1 :s]))
+                                (fade [_ _ _k _v]))))
+          c (m/memo (fn [x] (swap! call-count inc) x) conf)]
       (c :short)
       (c :long)
-      ;; read :short during its 1s TTL window
-      (Thread/sleep 500)
+      (advance-ms! now 500)
       (c :short)
-      ;; wait for the 1s TTL to expire
-      (Thread/sleep 700)
-      ;; :short should have expired despite being read during its TTL
+      (advance-ms! now 700)
       (is (= {'(:long) :long} (m/as-map c)))
-      ;; calling :short again should re-invoke the function
       (reset! call-count 0)
       (c :short)
       (is (= 1 @call-count)))))

@@ -25,6 +25,9 @@ public interface ICache {
      * <p>
      * - segment is Segment record provided by the mount point, it contains information that allows Cache
      * to separate caches for different functions
+     * <p>
+     * Implementations may return a value wrapped in {@link EntryMeta} (preserving {@code do-not-cache}
+     * and secondary IDs for multi-cache composition); unwrapping is performed by the mount point.
      *
      * @param segment
      * @param args
@@ -34,6 +37,9 @@ public interface ICache {
 
     /**
      * Return cached value if present (and available immediately) in cache or memento.base/absent otherwise.
+     * <p>
+     * Implementations may return a value wrapped in {@link EntryMeta} (preserving secondary IDs for
+     * multi-cache composition); unwrapping is performed by the mount point.
      *
      * @param segment
      * @param args

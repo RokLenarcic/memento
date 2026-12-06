@@ -13,7 +13,7 @@ public class CacheKey {
     public CacheKey(Object id, Object args) {
         this.id = id;
         this.args = args;
-        this._hq = 31 * id.hashCode() + Util.hasheq(args);
+        this._hq = 31 * Objects.hashCode(id) + Util.hasheq(args);
     }
 
     public Object getId() {

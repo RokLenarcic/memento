@@ -78,12 +78,12 @@ public class Segment {
         if (this == o) return true;
         if (o == null || getClass() != o.getClass()) return false;
         Segment segment = (Segment) o;
-        return keyFn.equals(segment.keyFn) && id.equals(segment.id);
+        return Objects.equals(keyFn, segment.keyFn) && Objects.equals(id, segment.id);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(f, keyFn, id);
+        return Objects.hash(keyFn, id);
     }
 
     public Segment withFn(IFn newF) {

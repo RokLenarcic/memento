@@ -39,10 +39,11 @@ A `Segment` contains metadata about a memoized function binding:
 
 ```java
 public class Segment {
-    public final IFn f;       // Original function
-    public final IFn keyFn;   // Key transformation function
-    public final Object id;   // Identifier (typically var name)
-    public final Object conf; // Mount configuration
+    private final IFn f;               // Original function
+    private final IFn keyFn;           // Key transformation function
+    private final Object id;           // Identifier (typically var name)
+    private final IPersistentMap conf; // Mount configuration
+    // Accessed via getF(), getKeyFn(), getId(), getConf()
 }
 ```
 
@@ -82,16 +83,15 @@ clojure.lang.AFunction$1.doInvoke
 clojure.lang.RestFn.invoke
 ```
 
-### After Java Optimization (v1.1+)
+### After Java Optimization
 ```
 myns$myfn.invoke
 clojure.lang.AFn.applyToHelper
-memento.caffeine.CaffeineCache$fn__2052.invoke
-memento.caffeine.CaffeineCache.cached
+memento.caffeine.CaffeineCache_.cached
 memento.mount.CachedFn.invoke
 ```
 
-From 11 stack frames to 4.
+From 11 stack frames down to 3.
 
 ## Java Classes
 
@@ -110,10 +110,11 @@ From 11 stack frames to 4.
 - **`Cached`**: Marker interface for memoized functions
 - **`CachedFn`**: IFn implementation that delegates to mount point
 - **`CachedMultiFn`**: MultiFn wrapper for memoized multimethods
+- **`WrappedFn`**: `RestFn` wrapper for mount-level `ret-fn` / `ret-ex-fn` with direct `applyTo`
 
 ### `memento.caffeine`
 
-- **`CaffeineCache_`**: Core Caffeine operations
+- **`CaffeineCache_`**: Core Caffeine `ICache` implementation
 - **`SecondaryIndex`**: Maps secondary IDs to cache keys and coordinates Caffeine invalidation epochs
 - **`Expiry`**: Interface for variable per-entry expiry
 - **`SpecialPromise`**: Promise that tracks invalidation state during loads
@@ -233,14 +234,16 @@ body throws. Core does not create or interpret the Caffeine timeline state.
 `SpecialPromise.result` is updated through an `AtomicReferenceFieldUpdater`.
 The transitions are:
 
-- `deliver` / `deliverException`: CAS from `null` to a published value. Fails
-  if another writer (typically `invalidate`) already moved the field.
-- `invalidate`: `getAndSet` to `EntryMeta.absent`. Always wins; only interrupts
-  the loader thread if it observed a non-`absent` prior value (i.e. it actually
-  clobbered something, ensuring the interrupt has a meaningful target).
-- `reject`: unconditional `set` to `EntryMeta.absent`. Used when validation or
-  publication fails after `deliver`, preventing joiners from observing a result
-  that the loader discarded.
+- `deliver`: CAS from `null` to a published value. Fails if another writer
+  (typically `invalidate`) already moved the field.
+- `deliverException`: CAS from any non-`absent` value to `AltResult(t)`.
+  Fails if `invalidate` already set `EntryMeta.absent`.
+- `invalidate`: unconditional volatile write of `EntryMeta.absent`. Always wins;
+  interrupts the loader thread once via a `STATE` CAS (`AVAILABLE -> INTERRUPTING`).
+- `reject`: unconditional volatile write of `EntryMeta.absent`. Used when
+  validation or publication fails after `deliver`, preventing joiners (which
+  wait on the completion latch before reading `result`) from observing a
+  discarded result.
 
 ### Thread Interruption
 
@@ -296,18 +299,12 @@ When `memo-clear-sec-id!` is called:
 
 ### EntryMeta
 
-Cached values are wrapped in `EntryMeta` which tracks:
-- The actual value
-- Whether to cache (`noCache` flag from `do-not-cache`)
-- Set of secondary IDs (for secondary index)
+Result metadata is carried by `EntryMeta` (and its subclasses `NoCacheEntryMeta` for `do-not-cache` and `CacheEntry` for stored entries):
+- The actual value (`getV()`)
+- Whether to cache (`isNoCache()`)
+- Set of secondary IDs (`getSecIds()`)
 
-```java
-public class EntryMeta {
-    public final Object v;           // The cached value
-    public final boolean noCache;    // If true, don't cache this
-    public final Set secIds;         // Set of arbitrary secondary IDs
-}
-```
+`ICache.cached` and `ICache.ifCached` return raw values (preserving `EntryMeta` when present so multi-cache tiers propagate `do-not-cache` and secondary IDs), and mount points unwrap via `EntryMeta.unwrap` at the function boundary.
 
 ## Reload Guards
 
@@ -316,7 +313,7 @@ In development, namespaces are frequently reloaded. When a memoized function's v
 2. New function is created (with new mount point)
 3. Tag mappings for old function become stale
 
-Reload guards use Java finalizers to clean up:
+Reload guards use `java.lang.ref.Cleaner` to clean up:
 - When old memoized function is GCed
 - Its mount point is removed from tag mappings
 - This prevents memory leaks and stale references
@@ -332,8 +329,7 @@ Disable for production: `-Dmemento.reloadable=false`
 ```
 
 1. `memento.base/new-cache` multimethod dispatches on `mc/type`
-2. For Caffeine: builds `Caffeine` instance with configuration
-3. Wraps in `CaffeineCache` record implementing `ICache`
+2. For Caffeine: builds `Caffeine` instance with configuration and instantiates `CaffeineCache_` (`ICache`)
 
 ### Binding
 
@@ -354,23 +350,19 @@ Disable for production: `-Dmemento.reloadable=false`
 ```
 
 1. `CachedFn.invoke` called with args
-2. Delegates to `IMountPoint.cached`
-3. Mount point resolves actual cache (may involve tag lookup)
-4. Creates `CacheKey` from segment ID + transformed args
-5. Caffeine lookup (hit) - returns value
-6. Applies `ret-fn` if configured
-7. Returns to caller
+2. Resolves active cache via `IMountPoint.mountedCache` (may involve tag lookup)
+3. Creates `CacheKey` from segment ID + transformed args
+4. Caffeine lookup (hit) - returns unwrapped value from `CacheEntry`
+5. Returns to caller
 
 ### Cache Miss
 
-1. Steps 1-4 same as hit
-2. Caffeine lookup (miss) - triggers load function
-3. Load function calls original function with args
-4. Result wrapped in `EntryMeta`
-5. Applies `ret-fn`, extracts secondary IDs
-6. If `noCache` flag set, returns without caching
-7. Otherwise stores in cache, updates secondary index
-8. Returns to caller
+1. Steps 1-3 same as hit
+2. Caffeine lookup (miss) - installs `SpecialPromise` and invokes original function with args
+3. Applies `ret-fn` if configured, extracts `noCache` flag and secondary IDs from `EntryMeta` if present
+4. If `noCache` flag set, removes promise and returns without caching
+5. Otherwise stores `CacheEntry` in cache, updates secondary index if secondary IDs are present
+6. Returns unwrapped value to caller
 
 ## Extending Memento
 

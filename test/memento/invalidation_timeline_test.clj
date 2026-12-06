@@ -37,6 +37,43 @@
            invalidation (.startInvalidation timeline (List/of))]
        (.endInvalidation timeline invalidation)
        (is (not (.invalidated timeline operation (java-set :a))))))
+  (testing "matches identifiers using Clojure equivalency regardless of set sizes"
+    (let [timeline (InvalidationTimeline.)
+          op1 (.startOperation timeline)
+          inv1 (.startInvalidation timeline (List/of [:u (int 1)] :other1 :other2))]
+      (is (.hasActiveInvalidation timeline #{(list :u (long 1))}))
+      (is (.hasActiveInvalidation timeline (java-set [:u (long 1)])))
+      (.endInvalidation timeline inv1)
+      ;; startedIds (size 3) > ids (size 1), both Clojure set and Java HashSet
+      (is (.invalidated timeline op1 #{[:u (long 1)]}))
+      (is (.invalidated timeline op1 (java-set (list :u (long 1))))))
+    (let [timeline (InvalidationTimeline.)
+          op2 (.startOperation timeline)
+          inv2 (.startInvalidation timeline (List/of [:u (int 1)]))]
+      (.endInvalidation timeline inv2)
+      ;; startedIds (size 1) <= ids (size 3)
+      (is (.invalidated timeline op2 #{(list :u (long 1)) :x :y}))
+      (is (.invalidated timeline op2 (java-set [:u (long 1)] :x :y))))
+    (let [timeline (InvalidationTimeline.)
+          op3 (.startOperation timeline)
+          inv-dup (.startInvalidation timeline [(int 1) (long 1)])]
+      (.endInvalidation timeline inv-dup)
+      (is (= {:dup-ids #{(long 1)}
+              :dup-immutable true
+              :dup-matched true}
+             {:dup-ids (.ids inv-dup)
+              :dup-immutable (try (.add ^Set (.ids inv-dup) :x) false (catch UnsupportedOperationException _ true))
+              :dup-matched (.invalidated timeline op3 (java-set (long 1)))}))))
+  (testing "rejects ending the same invalidation twice without corrupting overlapping counts"
+    (let [timeline (InvalidationTimeline.)
+          older (.startInvalidation timeline (List/of :a))
+          newer (.startInvalidation timeline (List/of :a))]
+      (.endInvalidation timeline older)
+      (is (thrown-with-msg? IllegalStateException #"already ended"
+                            (.endInvalidation timeline older)))
+      (is (.hasActiveInvalidation timeline (java-set :a)))
+      (.endInvalidation timeline newer)
+      (is (not (.hasActiveInvalidation timeline (java-set :a))))))
   (testing "rejects handles from another timeline"
     (let [first-timeline (InvalidationTimeline.)
           second-timeline (InvalidationTimeline.)

@@ -14,8 +14,11 @@
   cache this particular value."
   [v]
   (if (instance? EntryMeta v)
-    (do (.setNoCache ^EntryMeta v true) v)
-    (EntryMeta. v true #{})))
+    (let [^EntryMeta em v]
+      (if (.isNoCache em)
+        em
+        (EntryMeta/of (.getV em) true (.getSecIds em))))
+    (EntryMeta/of v true nil)))
 
 (defn with-sec-id
   "Wrap a function result value with an additional secondary ID.
@@ -24,8 +27,9 @@
    memo-clear-sec-id! and start-invalidation!."
   [v sec-id]
   (if (instance? EntryMeta v)
-    (do (.setSecIds ^EntryMeta v (conj (.getSecIds ^EntryMeta v) sec-id)) v)
-    (EntryMeta. v false #{sec-id})))
+    (let [^EntryMeta em v]
+      (EntryMeta/of (.getV em) (.isNoCache em) (conj (.getSecIds em) sec-id)))
+    (EntryMeta/of v false #{sec-id})))
 
 (defn create
   "Create a cache.
@@ -50,7 +54,7 @@
    - memento.core/seed"
   [fn-or-var mount-conf cache]
   (when-not (instance? ICache cache)
-    (throw (IllegalArgumentException. "Argument should satisfy memento.base/Cache")))
+    (throw (IllegalArgumentException. "Argument should implement memento.base.ICache")))
   (mount/bind fn-or-var mount-conf cache))
 
 (defn memo
@@ -60,10 +64,9 @@
   going into cache create configuration.
 
   If no configuration is provided, meta of the fn or var is examined.
-
-  The value of :memento.core/cache meta key is used as conf parameter
-  in memento.core/memo. If :memento.core/mount key is also present, then
-  they are used as cache and conf parameters respectively."
+  Memento config keys (memento.config/*, memento.caffeine.config/*, etc.) at the root of meta
+  are split into mount and cache settings; an optional :memento.core/cache key may supply an
+  ICache instance or a cache-only config map."
   ([fn-or-var]
    (let [[mount-conf cache-conf] (mount/meta-confs (meta fn-or-var))]
      (memo fn-or-var mount-conf cache-conf)))
@@ -75,13 +78,23 @@
         create
         (bind fn-or-var mount-conf))))
 
+(defn- resolve-meta-key [env k]
+  (cond
+    (keyword? k) k
+    (and (symbol? k) (not (contains? env k)))
+    (let [v (resolve env k)]
+      (when (var? v) @v))
+    :else nil))
+
 (defmacro defmemo
   "Like defn, but the var is defined with a memoized function in a single def
   (the var is never bound to the uncached function, no alter-var-root is used).
 
-  It expects caching configuration to be in meta under memento.core/cache key
-  (and optionally memento.core/mount), as expected by memo. The config forms are
-  evaluated once, the evaluated values are stored in var meta and used for caching.
+  Place Memento configuration keys directly in the function metadata map (e.g.
+  {mc/type mc/caffeine mc/ttl [5 :m] mc/tags [:request]}). An optional mc/cache
+  (:memento.core/cache) key may be used to pass an existing ICache instance or a
+  cache-only configuration map. Config forms are evaluated once, stored in var
+  meta, and used for caching.
 
   Primitive type hints (long, double) are not supported."
   {:arglists '([name doc-string? attr-map? [params*] prepost-map? body]
@@ -89,14 +102,23 @@
   [& body]
   (let [[_ name-sym init] (macroexpand-1 `(defn ~@body))
         name-meta (meta name-sym)
-        conf-keys (filter #(contains? name-meta %) [::mount ::cache])
-        locals (zipmap conf-keys (map #(gensym (name %)) conf-keys))]
+        conf-entries (keep (fn [[raw-k v]]
+                             (let [resolved (resolve-meta-key &env raw-k)]
+                               (when (mount/config-key? resolved)
+                                 [raw-k resolved (gensym (name resolved)) v])))
+                           name-meta)
+        bindings (mapcat (fn [[_ _ local v]] [local v]) conf-entries)
+        var-meta (reduce (fn [m [raw-k resolved local _]]
+                           (-> m (dissoc raw-k) (assoc resolved local)))
+                         name-meta
+                         conf-entries)
+        conf-map (into {} (map (fn [[_ resolved local _]] [resolved local])) conf-entries)]
     (when (mount/prim-hinted? name-meta)
       (throw (IllegalArgumentException.
                (str "defmemo " name-sym ": primitive type hints are not supported on memoized functions"))))
-    `(let [~@(mapcat (fn [[k local]] [local (get name-meta k)]) locals)]
-       (def ~(vary-meta name-sym merge locals)
-         (mount/bind-var-fn ~init (var ~(with-meta name-sym nil)) ~locals)))))
+    `(let [~@bindings]
+       (def ~(with-meta name-sym var-meta)
+         (mount/bind-var-fn ~init (var ~(with-meta name-sym nil)) ~conf-map)))))
 
 (defn active-cache
   "Return Cache instance from the function, if present."
@@ -114,7 +136,7 @@
   "Invalidate all entries in Cache. Returns cache."
   [cache]
   (when-not (instance? ICache cache)
-    (throw (IllegalArgumentException. "Argument should satisfy memento.base/Cache")))
+    (throw (IllegalArgumentException. "Argument should implement memento.base.ICache")))
   (base/invalidate-all cache))
 
 (defn none-cache?
@@ -336,11 +358,12 @@
          cache-call (bindings 1)
          _ (assert (list? cache-call))
          f (first cache-call)
-         _ (assert (symbol? f))]
-     `(if-let [mnt# (mount/mount-point ~(first cache-call))]
-        (let [mnt# (if (instance? Cached mnt#) (.getMp mnt#) mnt#)
-              cached# (.ifCached mnt# '~(next cache-call))]
-          (if (= cached# base/absent)
+         _ (assert (symbol? f))
+         arg-forms (next cache-call)]
+     `(if-let [^memento.mount.IMountPoint mnt# (mount/mount-point ~f)]
+        (let [^memento.mount.IMountPoint mnt# (if (instance? Cached mnt#) (.getMp ^memento.mount.Cached mnt#) mnt#)
+              cached# (.ifCached mnt# ~(when arg-forms `(list ~@arg-forms)))]
+          (if (identical? cached# base/absent)
             ~else
             (let [~form cached#] ~then)))
         (throw (ex-info (str "Function " ~(str f) " is not a cached function")

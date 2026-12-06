@@ -71,34 +71,40 @@
     ;; First check that the basic memo behavior holds
     (check-core-features #(memo % (size< 2)))
 
-    ;; Now check FIFO-specific behavior
-    (testing "that when the limit threshold is not breached, the cache works like the basic version"
-      (are [x y] =
-                 42                 (mine 42)
-                 {[42] 42}          (as-map mine)
-                 43                 (mine 43)
-                 {[42] 42, [43] 43} (as-map mine)
-                 42                 (mine 42)
-                 {[42] 42, [43] 43} (as-map mine)))
-    (testing "that when the limit is breached, the oldest value is dropped"
-      (are [x y] =
-                 44                 (mine 44)
-                 {[44] 44, [43] 43} (as-map mine)))))
+    (testing "when the limit threshold is not breached, entries remain cached"
+      (are [expected actual] (= expected actual)
+        42                 (mine 42)
+        {[42] 42}          (as-map mine)
+        43                 (mine 43)
+        {[42] 42, [43] 43} (as-map mine)
+        42                 (mine 42)
+        {[42] 42, [43] 43} (as-map mine)))
+    (testing "when the limit is breached, eviction reduces size to the limit"
+      (is (= 44 (mine 44)))
+      ;; Caffeine runs size eviction asynchronously; wait briefly for maintenance to complete.
+      (let [deadline (+ (System/nanoTime) 2000000000)]
+        (while (and (> (count (as-map mine)) 2)
+                    (< (System/nanoTime) deadline))
+          (Thread/sleep 5)))
+      (is (<= (count (as-map mine)) 2)))))
 
 
 (deftest test-ttl
   ;; First check that the basic memo behavior holds
   (check-core-features #(memo % (assoc inf mc/ttl 2)))
 
-  ;; Now check TTL-specific behavior
-  (let [mine (memo identity (assoc inf mc/ttl [2 :s]))]
-    (are [x y] =
-               42        (mine 42)
-               {[42] 42} (as-map mine))
-    (Thread/sleep 3000)
-    (are [x y] =
-               43        (mine 43)
-               {[43] 43} (as-map mine)))
+  ;; Now check TTL-specific behavior deterministically with a ticker
+  (let [now (atom 0)
+        mine (memo identity (assoc inf
+                                   mc/ttl [2 :s]
+                                   mcc/ticker #(deref now)))]
+    (is (= {:first 42 :before-expiry {[42] 42}}
+           {:first (mine 42)
+            :before-expiry (as-map mine)}))
+    (swap! now + 3000000000)
+    (is (= {:second 43 :after-expiry {[43] 43}}
+           {:second (mine 43)
+            :after-expiry (as-map mine)})))
 
   (let [mine  (memo identity (assoc inf mc/ttl [5 :ms]))
         limit 2000000
@@ -113,7 +119,7 @@
              (- (System/currentTimeMillis) start) "ms")))
 
 (deftest test-memoization-utils
-  (let [CACHE_IDENTITY (:memento.mount/mount (meta id))]
+  (let [CACHE_IDENTITY (active-cache id)]
     (testing "that the stored cache is not null"
       (is (instance? IMountPoint id)))
     (testing "that a populated function looks correct at its inception"
@@ -139,7 +145,7 @@
         (is (memo-clear! id))
         (is (empty? (as-map id)))))
     (testing "that after all manipulations, the cache maintains its identity"
-      (is (identical? CACHE_IDENTITY (:memento.mount/mount (meta id)))))
+      (is (identical? CACHE_IDENTITY (active-cache id))))
     (testing "that a cache can be seeded and used normally"
       (memo-clear! id)
       (is (memo-add! id {[42] 42}))
@@ -203,35 +209,64 @@
 (defn segment-id [f] (-> ^memento.mount.Cached f .getMp .segment .getId))
 
 (deftest defmemo-test
-  (testing "preserves defn metadata, evaluates config once, binds memoized fn with var id"
+  (testing "preserves defn metadata, evaluates root config once, binds memoized fn with var id"
     (let [[var-meta evals var-name id results]
           (eval-in-temp-ns
             {}
             '(def evals (atom 0))
             '(m/defmemo f
                "Docstring."
-               {::m/cache (do (swap! evals inc) {mc/type mc/caffeine})
+               {mc/type (do (swap! evals inc) mc/caffeine)
+                mc/tags [:t]
                 :custom :value}
                (^String [^Long x] (str x))
                ([x y] (str x y)))
             `[(meta (var ~'f)) @~'evals (str (var ~'f)) (segment-id ~'f)
-              [(m/memoized? ~'f) (~'f 1) (~'f 1 2)]])
+              [(m/memoized? ~'f) (m/tags ~'f) (~'f 1) (~'f 1 2)]])
           [arity-1] (:arglists var-meta)]
       (is (= {:doc "Docstring."
               :custom :value
               :arglists '([x] [x y])
-              ::m/cache {mc/type mc/caffeine}
+              mc/type mc/caffeine
+              mc/tags [:t]
               :return-tag 'java.lang.String
               :arg-tag 'Long
               :evals 1
               :id var-name
-              :results [true "1" "12"]}
-             (-> (select-keys var-meta [:doc :custom :arglists ::m/cache])
+              :results [true [:t] "1" "12"]}
+             (-> (select-keys var-meta [:doc :custom :arglists mc/type mc/tags])
                  (assoc :return-tag (:tag (meta arity-1))
                         :arg-tag (:tag (meta (first arity-1)))
                         :evals evals
                         :id id
                         :results results))))))
+  (testing "supports mc/cache as an ICache instance or cache-only config map alongside root mount settings"
+    (let [result (eval-in-temp-ns
+                   {}
+                   '(def calls (atom 0))
+                   '(def shared (m/create {mc/type mc/caffeine}))
+                   '(m/defmemo f-shared
+                      {mc/tags [:shared]
+                       mc/cache shared}
+                      [x]
+                      (swap! calls inc)
+                      x)
+                   '(m/defmemo f-cache-map
+                      {mc/tags [:mapped]
+                       mc/key-fn rest
+                       mc/cache {mc/type mc/caffeine
+                                 mc/key-fn #(mapv inc %)}}
+                      [_ignored x]
+                      (swap! calls inc)
+                      x)
+                   '[(f-shared 1) (f-shared 1)
+                     (identical? shared (m/active-cache f-shared))
+                     (m/tags f-shared)
+                     (f-cache-map :a 10) (f-cache-map :b 10)
+                     (m/as-map f-cache-map)
+                     @calls])]
+      (is (= [1 1 true [:shared] 10 10 {[11] 10} 2]
+             result))))
   (testing "primitive hints are rejected at macro expansion time"
     (are [form] (re-find #"primitive type hints"
                          (try (macroexpand-1 form) ""
@@ -242,15 +277,15 @@
       '(memento.core/defmemo ^long f [x] x))))
 
 (deftest defmemo-mount-id-test
-  (are [mount-conf expected-id]
+  (are [extra-meta expected-id]
     (let [[var-name id] (eval-in-temp-ns
                           {}
-                          `(m/defmemo ~'f {::m/mount ~mount-conf ::m/cache ~inf} [~'x] ~'x)
+                          `(m/defmemo ~'f ~(merge inf extra-meta) [~'x] ~'x)
                           `[(str (var ~'f)) (segment-id ~'f)])]
       (= (or expected-id var-name) id))
     {} nil
-    [:tag-a] nil
-    :tag-a nil
+    {mc/tags [:tag-a]} nil
+    {mc/tags :tag-a} nil
     {mc/id :custom} :custom))
 
 (deftest defmemo-direct-linking-test
@@ -259,7 +294,7 @@
            (eval-in-temp-ns
              {:direct-linking true}
              '(def calls (atom 0))
-             '(m/defmemo f {::m/cache {mc/type mc/caffeine}} [n]
+             '(m/defmemo f {mc/type mc/caffeine} [n]
                 (swap! calls inc)
                 (if (zero? n) 0 (+ n (f (dec n)))))
              '(defn g [n] (f n))
@@ -355,11 +390,18 @@
       (is (= 50 @access-nums)))))
 
 (deftest secondary-index-eviction-test
-  (testing "adding secondary IDs"
-    (is (= (EntryMeta. 1 false #{[:person 55]})
-           (with-sec-id 1 [:person 55])))
-    (is (= (EntryMeta. 1 true #{[:person 55] [:account 6]})
-           (-> 1 (with-sec-id [:person 55]) (with-sec-id [:account 6]) do-not-cache))))
+  (testing "adding secondary IDs and do-not-cache preserves immutability"
+    (let [base (with-sec-id 1 [:person 55])
+          extra-sec (with-sec-id base [:account 6])
+          no-cache (do-not-cache base)]
+      (is (= {:base (EntryMeta/of 1 false #{[:person 55]})
+              :extra (EntryMeta/of 1 false #{[:person 55] [:account 6]})
+              :no-cache (EntryMeta/of 1 true #{[:person 55]})
+              :chained (EntryMeta/of 1 true #{[:person 55] [:account 6]})}
+             {:base base
+              :extra extra-sec
+              :no-cache no-cache
+              :chained (-> 1 (with-sec-id [:person 55]) (with-sec-id [:account 6]) do-not-cache)}))))
   (testing "secondary-ID eviction"
     (let [f (memo (fn [x] (with-sec-id x [:entity x])) :tag inf)]
       (is (= {} (as-map f)))
@@ -676,19 +718,40 @@
       (is (= 1 @access-nums)))))
 
 (deftest if-cached-test
-  (testing "if-cached executes then when cached"
-    (let [x (m/memo identity {mc/type mc/caffeine})]
+  (testing "if-cached evaluates arguments and handles 0-arg, expressions, and cached nil"
+    (let [x (m/memo (fn
+                      ([] :zero)
+                      ([a] (when-not (= a :nil) a))
+                      ([a b] (+ a b)))
+                    {mc/type mc/caffeine})
+          k 2]
+      (x)
       (x 2)
-      (is (= 2
-             (m/if-cached [y (x 2)]
-               y
-               (throw (ex-info "Shouldn't throw" {})))))))
-  (testing "if-cached executes else when not cached"
-    (let [x (m/memo identity {mc/type mc/caffeine})]
-      (is (= ::none
-             (m/if-cached [y (x 2)]
-               (throw (ex-info "Shouldn't throw" {}))
-               ::none))))))
+      (x :nil)
+      (x 3 4)
+      (is (= {:zero :zero
+              :literal 2
+              :local 2
+              :expr 7
+              :cached-nil nil
+              :miss ::none}
+             {:zero (m/if-cached [y (x)] y ::none)
+              :literal (m/if-cached [y (x 2)] y ::none)
+              :local (m/if-cached [y (x k)] y ::none)
+              :expr (m/if-cached [y (x (+ 1 2) 4)] y ::none)
+              :cached-nil (m/if-cached [y (x :nil)] y ::none)
+              :miss (m/if-cached [y (x 99)] y ::none)}))))
+  (testing "if-cached does not remove locked-out entries when invalidation aborts"
+    (let [calls (atom 0)
+          f (m/memo (fn [k] (m/with-sec-id (swap! calls inc) [:if-cached-lockout k])) inf)]
+      (is (= 1 (f 1)))
+      (let [finish! (m/start-invalidation! [:if-cached-lockout 1])]
+        (is (= ::none (m/if-cached [v (f 1)] v ::none)))
+        (finish! false))
+      (is (= {:if-cached 1 :call 1 :calls 1}
+             {:if-cached (m/if-cached [v (f 1)] v ::none)
+              :call (f 1)
+              :calls @calls})))))
 
 (deftest put-during-load-test
   (testing "adding entries during load"
@@ -716,11 +779,12 @@
   (testing "concurrent test"
     (let [cnt (atom 0)
           f (m/memo (fn [x]
-                      (Thread/sleep 1000)
+                      (Thread/sleep 100)
                       (swap! cnt inc) x)
                     inf)
           v (doall (repeatedly 5 #(future (f 1))))]
-      (is (= [1 1 1 1 1] (mapv deref v))))))
+      (is (= {:values [1 1 1 1 1] :calls 1}
+             {:values (mapv deref v) :calls @cnt})))))
 
 (deftest vectors-key-fn*
   (testing "vectors don't throw exception when used with key-fn*"
@@ -911,6 +975,57 @@
       (reset! release? true)
       (is (= 2 @load))
       (is (true? @retry-interrupted?))))
+  (testing "cache invalidation interrupts an in-flight load and clears the interrupt before retry"
+    (let [started (promise)
+          interrupted? (promise)
+          retry-interrupted? (atom nil)
+          calls (atom 0)
+          c (m/memo (fn []
+                      (let [n (swap! calls inc)]
+                        (if (= n 1)
+                          (do
+                            (deliver started true)
+                            (try
+                              (Thread/sleep 5000)
+                              (deliver interrupted? false)
+                              (catch InterruptedException _
+                                (deliver interrupted? true)
+                                (.interrupt (Thread/currentThread)))))
+                          (reset! retry-interrupted? (.isInterrupted (Thread/currentThread))))
+                        n))
+                    inf)
+          load (future (c))]
+      @started
+      (m/memo-clear-cache! (m/active-cache c))
+      (is (= {:result 2 :interrupted true :retry-interrupted false :map {nil 2}}
+             {:result (deref load 5000 :timeout)
+              :interrupted (deref interrupted? 5000 :timeout)
+              :retry-interrupted @retry-interrupted?
+              :map (as-map c)}))))
+  (testing "secondary-ID invalidation uses Clojure equivalency"
+    (let [calls (atom 0)
+          f (m/memo (fn [x] (m/with-sec-id [x (swap! calls inc)] [:equiv (int x)])) inf)]
+      (is (= [1 1] (f 1)))
+      ;; Invalidate with a Long inside a list (Clojure-equivalent to [:equiv (int 1)])
+      (m/memo-clear-sec-id! (list :equiv (long 1)))
+      (is (= {} (as-map f)))
+      (is (= [1 2] (f 1)))
+      ;; Lockout with equivalent ID blocks concurrent reads until finished
+      (let [finish! (m/start-invalidation! [:equiv (long 1)] :extra-1 :extra-2)
+            caller (future (f 1))]
+        (is (= :timeout (deref caller 200 :timeout)))
+        (finish! true)
+        (is (= [1 3] (deref caller 5000 :timeout))))))
+  (testing "nil secondary ID works across indexing, invalidation, and with-invalidation"
+    (let [calls (atom 0)
+          f (m/memo (fn [x] (m/with-sec-id [x (swap! calls inc)] nil)) inf)]
+      (is (= [1 1] (f 1)))
+      (m/memo-clear-sec-id! nil)
+      (is (= {} (as-map f)))
+      (is (= [1 2] (f 1)))
+      (m/with-invalidation [nil] :updated)
+      (is (= {} (as-map f)))
+      (is (= [1 3] (f 1)))))
   (testing "load started after invalidation can publish result"
     (let [a (atom 0)
           c (m/memo (fn [] (swap! a inc)) inf)]
@@ -987,55 +1102,108 @@
     (is (identical? EntryMeta/absent (b/if-cached (m/active-cache c) (.segment c) nil)))))
 
 (deftest ret-ex-fn-test
-  (let [transformed (RuntimeException.)
-        started (promise)
-        release (promise)
-        c (m/memo (fn []
-                    (deliver started true)
-                    @release
-                    (throw (IOException.)))
-                  (assoc inf mc/ret-ex-fn
-                         (fn [_ ex] (when (instance? IOException ex) transformed))))
-        owner (future (try (c) (catch Exception ex ex)))]
-    @started
-    (let [joiner (future (try (c) (catch Exception ex ex)))]
-      (deliver release true)
-      (is (identical? transformed @owner))
-      (is (identical? transformed @joiner)))))
+  (testing "transformed exception is delivered to both owner and joiner"
+    (let [transformed (RuntimeException.)
+          started (promise)
+          release (promise)
+          c (m/memo (fn []
+                      (deliver started true)
+                      @release
+                      (throw (IOException.)))
+                    (assoc inf mc/ret-ex-fn
+                           (fn [_ ex] (when (instance? IOException ex) transformed))))
+          owner (future (try (c) (catch Exception ex ex)))]
+      @started
+      (let [joiner (future (try (c) (catch Exception ex ex)))]
+        (deliver release true)
+        (is (= [true true]
+               [(identical? transformed @owner)
+                (identical? transformed @joiner)])))))
+  (testing "cache-level ret-ex-fn returning nil falls back to original throwable"
+    (let [original (IllegalStateException. "boom")
+          started (promise)
+          release (promise)
+          cache (m/create (assoc inf mc/ret-ex-fn (constantly nil)))
+          c (m/bind (fn []
+                      (deliver started true)
+                      @release
+                      (throw original))
+                    {}
+                    cache)
+          owner (future (try (c) (catch Throwable ex ex)))]
+      @started
+      (let [joiner (future (try (c) (catch Throwable ex ex)))]
+        (deliver release true)
+        (is (= [true true]
+               [(identical? original @owner)
+                (identical? original @joiner)])))))
+  (testing "cache-level ret-ex-fn throwing causes joiners to retry rather than observe nil"
+    (let [calls (atom 0)
+          started (promise)
+          release (promise)
+          ret-ex-boom (RuntimeException. "ret-ex boom")
+          cache (m/create (assoc inf mc/ret-ex-fn (fn [_ _] (throw ret-ex-boom))))
+          c (m/bind (fn []
+                      (if (= 1 (swap! calls inc))
+                        (do
+                          (deliver started true)
+                          @release
+                          (throw (IOException.)))
+                        :recovered))
+                    {}
+                    cache)
+          owner (future (try (c) (catch Throwable ex ex)))]
+      @started
+      (let [joiner (future (c))]
+        (Thread/sleep 50)
+        (deliver release true)
+        (is (= {:owner-same true :joiner :recovered :calls 2}
+               {:owner-same (identical? ret-ex-boom @owner)
+                :joiner (deref joiner 5000 :timeout)
+                :calls @calls}))))))
 
 (deftest variable-expiry-test
   (testing "Variable expiry"
-    (let [c (m/memo
+    (let [now (atom 0)
+          c (m/memo
               identity
-              (assoc inf mcc/expiry
-                         (reify Expiry
-                           (ttl [this _ k v] v)
-                           (fade [this _ k v]))))]
+              (assoc inf
+                     mcc/ticker #(deref now)
+                     mcc/expiry
+                     (reify Expiry
+                       (ttl [this _ k v] v)
+                       (fade [this _ k v]))))]
       (c 1)
       (c 2)
       (c 3)
-      (Thread/sleep 1100)
+      (swap! now + 1100000000)
       (is (= {'(2) 2 '(3) 3} (m/as-map c)))))
   (testing "Variable expiry fade"
-    (let [c (m/memo
+    (let [now (atom 0)
+          c (m/memo
               identity
-              (assoc inf mcc/expiry
-                         (reify Expiry
-                           (ttl [this _ k v] )
-                           (fade [this _ k v] v))))]
+              (assoc inf
+                     mcc/ticker #(deref now)
+                     mcc/expiry
+                     (reify Expiry
+                       (ttl [this _ k v])
+                       (fade [this _ k v] v))))]
       (c 1)
       (c 2)
       (c 3)
-      (Thread/sleep 1100)
+      (swap! now + 1100000000)
       (is (= {'(2) 2 '(3) 3} (m/as-map c)))))
   (testing "variable expiry via meta"
-    (let [c (m/memo
+    (let [now (atom 0)
+          c (m/memo
               #(with-meta {} {mc/ttl (long (+ 1 %))})
-              (assoc inf mcc/expiry mcc/meta-expiry))]
+              (assoc inf
+                     mcc/ticker #(deref now)
+                     mcc/expiry mcc/meta-expiry))]
       (c 1)
       (c 2)
       (c 3)
-      (Thread/sleep 1100)
+      (swap! now + 1100000000)
       (is (= {'(1) {} '(2) {} '(3) {}} (m/as-map c)))
-      (Thread/sleep 1000)
+      (swap! now + 1000000000)
       (is (= {'(2) {} '(3) {}} (m/as-map c))))))

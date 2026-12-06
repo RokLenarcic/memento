@@ -32,11 +32,13 @@ public interface Expiry {
         public Object ttl(IPersistentMap conf, Object k, Object v) {
             if (v instanceof IObj) {
                 IPersistentMap meta = ((IObj) v).meta();
-                Object ttl = meta.valAt(Durations.ttlKw);
-                if (ttl != null) {
-                    return ttl;
+                if (meta != null) {
+                    Object ttl = meta.valAt(Durations.ttlKw);
+                    if (ttl != null) {
+                        return ttl;
+                    }
+                    return meta.valAt(Durations.fadeKw);
                 }
-                return meta.valAt(Durations.fadeKw);
             }
             return null;
         }
@@ -45,7 +47,9 @@ public interface Expiry {
         public Object fade(IPersistentMap conf, Object k, Object v) {
             if (v instanceof IObj) {
                 IPersistentMap meta = ((IObj) v).meta();
-                return meta.valAt(Durations.fadeKw);
+                if (meta != null) {
+                    return meta.valAt(Durations.fadeKw);
+                }
             }
             return null;
         }

@@ -25,7 +25,7 @@
   "Cache setting, a long.
 
   Specifies the maximum weight of entries the cache may contain. If using this option,
-  you must provide `kw-weight` option for cache to calculate the weight of entries.
+  you must provide `kv-weight` option for cache to calculate the weight of entries.
 
   A cache may evict entries before the specified limit is reached."
   :memento.caffeine/weight<)
@@ -42,30 +42,6 @@
   - the third argument is the value (after ret-fn being applied)"
   :memento.caffeine/kv-weight)
 
-;; makes no sense, since user cannot hold on to our CacheKey instances
-#_(def weak-keys
-    "Cache setting, corresponds to .weakKeys on CacheBuilder.
-
-  Boolean flag, enabling storing keys using weak references.
-
-  Specifies that each key (not value) stored in the cache should be wrapped in a WeakReference
-  (by default, strong references are used).
-
-  Warning: when this method is used, the resulting cache will use identity (==) comparison
-  to determine equality of keys. Its Cache.asMap() view will therefore technically violate
-  the Map specification (in the same way that IdentityHashMap does).
-
-  The identity comparison makes this not very useful."
-    :memento.caffeine/weak-keys)
-
-(def weak-values
-  "Cache setting, corresponds to .weakValues on CacheBuilder.
-
-  Boolean flag, enabling storing values using weak references.
-
-  This allows entries to be garbage-collected if there are no other (strong or soft) references to the values."
-  :memento.caffeine/weak-values)
-
 (def soft-values
   "Cache setting, corresponds to .softValues on CacheBuilder.
 
@@ -75,16 +51,6 @@
   in response to memory demand. Because of the performance implications of using soft references,
   we generally recommend using the more predictable maximum cache size instead."
   :memento.caffeine/soft-values)
-
-(def stats
-  "Cache setting, boolean flag, enabling collection of stats.
-
-  Corresponds to .enableStats on CacheBuilder.
-
-  You can retrieve a cache's stats by using memento.caffeine/stats.
-
-  Returns com.google.common.cache.CacheStats instance or nil."
-  :memento.caffeine/stats)
 
 (def ticker
   "Cache setting, corresponds to .ticker on CacheBuilder.

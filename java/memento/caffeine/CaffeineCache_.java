@@ -4,14 +4,19 @@ import clojure.lang.*;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.RemovalListener;
-import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import memento.base.*;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.function.BiFunction;
 
-public class CaffeineCache_ {
+public class CaffeineCache_ implements ICache {
+
+    private static final AtomicLongFieldUpdater<CaffeineCache_> CACHE_EPOCH_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(CaffeineCache_.class, "cacheEpoch");
+
+    private final IPersistentMap conf;
 
     private final BiFunction<Segment, ISeq, CacheKey> keyFn;
 
@@ -24,13 +29,18 @@ public class CaffeineCache_ {
 
     private volatile long cacheEpoch = InvalidationClock.NO_INVALIDATION_EPOCH;
 
-    private long lastInvalidation(Segment segment) {
-        return Long.max(segment.getInvalidationEpoch(), cacheEpoch);
+    private void invalidateCacheAt(long epoch) {
+        long current;
+        do {
+            current = cacheEpoch;
+            if (epoch <= current) {
+                return;
+            }
+        } while (!CACHE_EPOCH_UPDATER.compareAndSet(this, current, epoch));
     }
 
-    private boolean beingInvalidated(Segment segment, CacheEntry entry) {
-        return entry.getWriteEpoch() <= lastInvalidation(segment)
-               || lockedOut(entry.getSecIds());
+    private long lastInvalidation(Segment segment) {
+        return Long.max(segment.getInvalidationEpoch(), cacheEpoch);
     }
 
     private boolean lockedOut(IPersistentSet secIds) {
@@ -38,11 +48,17 @@ public class CaffeineCache_ {
     }
 
     public CaffeineCache_(Caffeine<Object, Object> builder, final IFn keyFn, final IFn retFn, final IFn retExFn) {
-        this(builder, keyFn, retFn, retExFn, true);
+        this(PersistentHashMap.EMPTY, builder, keyFn, retFn, retExFn, true);
     }
 
     public CaffeineCache_(Caffeine<Object, Object> builder, final IFn keyFn, final IFn retFn, final IFn retExFn,
                           boolean secondaryIndex) {
+        this(PersistentHashMap.EMPTY, builder, keyFn, retFn, retExFn, secondaryIndex);
+    }
+
+    public CaffeineCache_(IPersistentMap conf, Caffeine<Object, Object> builder, final IFn keyFn, final IFn retFn,
+                          final IFn retExFn, boolean secondaryIndex) {
+        this.conf = conf == null ? PersistentHashMap.EMPTY : conf;
         this.keyFn = keyFn == null ?
                 (segment, args) -> new CacheKey(segment.getId(), segment.getKeyFn().invoke(args)) :
                 (segment, args) -> new CacheKey(segment.getId(), keyFn.invoke(segment.getKeyFn().invoke(args)));
@@ -52,7 +68,17 @@ public class CaffeineCache_ {
         this.secondaryIndex = secondaryIndex;
     }
 
-    public Object cached(Segment segment, ISeq args) throws Throwable {
+    @Override
+    public IPersistentMap conf() {
+        return conf;
+    }
+
+    private static Object entryResult(CacheEntry entry) {
+        return entry.getSecIds().count() == 0 ? entry.getV() : entry;
+    }
+
+    @Override
+    public Object cached(Segment segment, ISeq args) {
         CacheKey key = keyFn.apply(segment, args);
         IPersistentSet lockedOutIds = null;
         do {
@@ -60,19 +86,25 @@ public class CaffeineCache_ {
                 // A secondary-ID lockout stays open for as long as the invalidating caller's
                 // underlying write takes. Retrying immediately would just lose again for that
                 // whole window, re-running the cached function every time, so wait it out.
-                SecondaryIndex.INSTANCE.awaitQuiescent(lockedOutIds);
+                try {
+                    SecondaryIndex.INSTANCE.awaitQuiescent(lockedOutIds);
+                } catch (InterruptedException e) {
+                    throw Util.sneakyThrow(e);
+                }
                 lockedOutIds = null;
             }
             SpecialPromise promise = new SpecialPromise(InvalidationClock.current());
             Object cached = delegate.asMap().putIfAbsent(key, promise);
             if (cached == null) {
+                CacheEntry indexedEntry = null;
                 try {
                     memento.base.InvalidationTimeline.Operation operation = secondaryIndex
                             ? SecondaryIndex.INSTANCE.startOperation()
                             : null;
                     promise.startLoad(operation);
                     // calculate value
-                    Object result = AFn.applyToHelper(segment.getF(), args);
+                    IFn f = segment.getF();
+                    Object result = f instanceof RestFn ? f.applyTo(args) : AFn.applyToHelper(f, args);
                     if (retFn != null) {
                         result = retFn.invoke(args, result);
                     }
@@ -82,21 +114,26 @@ public class CaffeineCache_ {
                         if (metadata.isNoCache()) {
                             if (delegate.asMap().remove(key, promise)
                                     && promise.deliver(result, lastInvalidation(segment))) {
-                                return EntryMeta.unwrap(result);
+                                return result;
                             } else {
                                 promise.reject();
-                                lockedOutIds = ids;
+                                if (secondaryIndex && ids.count() != 0) {
+                                    lockedOutIds = ids;
+                                }
                                 continue;
                             }
                         }
                         if (secondaryIndex && ids.count() != 0) {
                             CacheEntry entry = CacheEntry.fromResult(result, InvalidationClock.claimWriteEpoch());
                             SecondaryIndex.INSTANCE.add(this, key, entry);
+                            indexedEntry = entry;
                             if (promise.deliver(result, lastInvalidation(segment))
                             && delegate.asMap().replace(key, promise, entry)) {
-                                return EntryMeta.unwrap(result);
+                                indexedEntry = null;
+                                return entry;
                             } else {
                                 SecondaryIndex.INSTANCE.removeKeys(this, key, entry);
+                                indexedEntry = null;
                                 delegate.asMap().remove(key, promise);
                                 promise.reject();
                                 lockedOutIds = ids;
@@ -115,13 +152,17 @@ public class CaffeineCache_ {
                         promise.reject();
                         continue;
                     }
-                    return EntryMeta.unwrap(result);
+                    return entryResult(entry);
                 } catch (Throwable t) {
+                    if (indexedEntry != null) {
+                        SecondaryIndex.INSTANCE.removeKeys(this, key, indexedEntry);
+                    }
                     delegate.asMap().remove(key, promise);
                     if (!promise.isInvalid()) {
-                        Throwable delivered = retExFn == null ? t : (Throwable) retExFn.invoke(args, t);
+                        Throwable transformed = retExFn == null ? t : (Throwable) retExFn.invoke(args, t);
+                        Throwable delivered = transformed == null ? t : transformed;
                         if (promise.deliverException(delivered)) {
-                            throw delivered;
+                            throw Util.sneakyThrow(delivered);
                         }
                     }
                 } finally {
@@ -134,7 +175,7 @@ public class CaffeineCache_ {
                     Object ret = sp.await(key);
                     if (ret != EntryMeta.absent) {
                         // if not invalidated, return the value
-                        return EntryMeta.unwrap(ret);
+                        return ret;
                     }
                 } else {
                     CacheEntry entry = (CacheEntry) cached;
@@ -148,58 +189,70 @@ public class CaffeineCache_ {
                         lockedOutIds = entry.getSecIds();
                         continue;
                     }
-                    return CacheEntry.unwrap(entry);
+                    return entryResult(entry);
                 }
                 // else try to initiate load again
             }
         } while (true);
     }
 
-    public Object ifCached(Segment segment, ISeq args) throws Throwable {
+    @Override
+    public Object ifCached(Segment segment, ISeq args) {
         CacheKey key = keyFn.apply(segment, args);
         Object v = delegate.getIfPresent(key);
         Object absent = EntryMeta.absent;
         if (v == null) {
             return absent;
         } else if (v instanceof SpecialPromise) {
-            SpecialPromise p = (SpecialPromise) v;
-            Object ret = p.getNow();
-            return ret == absent ? absent : EntryMeta.unwrap(ret);
+            return ((SpecialPromise) v).getNow();
         } else {
             CacheEntry entry = (CacheEntry) v;
-            if (beingInvalidated(segment, entry)) {
+            if (entry.getWriteEpoch() <= lastInvalidation(segment)) {
                 delegate.asMap().remove(key, entry);
                 return absent;
             }
-            return CacheEntry.unwrap(entry);
+            if (lockedOut(entry.getSecIds())) {
+                return absent;
+            }
+            return entryResult(entry);
         }
     }
 
-    public void invalidate(Segment segment) {
+    @Override
+    public ICache invalidate(Segment segment) {
         segment.invalidateAt(InvalidationClock.claimInvalidationEpoch());
-        final Iterator<Map.Entry<CacheKey, Object>> iter = delegate.asMap().entrySet().iterator();
-        while (iter.hasNext()) {
-            Map.Entry<CacheKey, Object> it = iter.next();
+        final ConcurrentMap<CacheKey, Object> map = delegate.asMap();
+        for (Map.Entry<CacheKey, Object> it : map.entrySet()) {
             if (it.getKey().getId().equals(segment.getId())) {
                 Object v = it.getValue();
-                if (v instanceof SpecialPromise) {
+                if (map.remove(it.getKey(), v) && v instanceof SpecialPromise) {
                     ((SpecialPromise) v).invalidate();
                 }
-                iter.remove();
             }
         }
+        return this;
     }
 
-    public void invalidate(Segment segment, ISeq args) {
+    @Override
+    public ICache invalidate(Segment segment, ISeq args) {
         Object v = delegate.asMap().remove(keyFn.apply(segment, args));
         if (v instanceof SpecialPromise) {
             ((SpecialPromise) v).invalidate();
         }
+        return this;
     }
 
-    public void invalidateAll() {
-        cacheEpoch = InvalidationClock.claimInvalidationEpoch();
-        delegate.invalidateAll();
+    @Override
+    public ICache invalidateAll() {
+        invalidateCacheAt(InvalidationClock.claimInvalidationEpoch());
+        final ConcurrentMap<CacheKey, Object> map = delegate.asMap();
+        for (Map.Entry<CacheKey, Object> it : map.entrySet()) {
+            Object v = it.getValue();
+            if (map.remove(it.getKey(), v) && v instanceof SpecialPromise) {
+                ((SpecialPromise) v).invalidate();
+            }
+        }
+        return this;
     }
 
     /**
@@ -223,7 +276,8 @@ public class CaffeineCache_ {
         });
     }
 
-    public void addEntries(Segment segment, IPersistentMap argsToVals) {
+    @Override
+    public ICache addEntries(Segment segment, IPersistentMap argsToVals) {
         long writeEpoch = InvalidationClock.reserveWriteEpochs(argsToVals.count());
         for (Object o : argsToVals) {
             MapEntry entry = (MapEntry) o;
@@ -236,21 +290,49 @@ public class CaffeineCache_ {
             }
             writeEpoch++;
         }
+        return this;
     }
 
-    public ConcurrentMap<CacheKey, Object> asMap() {
+    private static ITransientMap assocImmediate(ITransientMap m, Object k, Object v) {
+        Object cv = v instanceof SpecialPromise ? ((SpecialPromise) v).getNow() : v;
+        return cv == EntryMeta.absent ? m : m.assoc(k, EntryMeta.unwrap(cv));
+    }
+
+    @Override
+    public IPersistentMap asMap() {
+        ITransientMap m = PersistentHashMap.EMPTY.asTransient();
+        for (Map.Entry<CacheKey, Object> e : delegate.asMap().entrySet()) {
+            m = assocImmediate(m, e.getKey(), e.getValue());
+        }
+        return m.persistent();
+    }
+
+    @Override
+    public IPersistentMap asMap(Segment segment) {
+        Object id = segment.getId();
+        ITransientMap m = PersistentHashMap.EMPTY.asTransient();
+        for (Map.Entry<CacheKey, Object> e : delegate.asMap().entrySet()) {
+            CacheKey k = e.getKey();
+            if (Util.equiv(id, k.getId())) {
+                m = assocImmediate(m, k.getArgs(), e.getValue());
+            }
+        }
+        return m.persistent();
+    }
+
+    public ConcurrentMap<CacheKey, Object> rawMap() {
         return delegate.asMap();
     }
 
-    public CacheStats stats() {
-        return delegate.stats();
+    @Override
+    public String toString() {
+        return "CaffeineCache{conf=" + conf + "}";
     }
 
-    public void loadData(Map map) {
+    public void loadData(Map<?, ?> map) {
         long writeEpoch = InvalidationClock.reserveWriteEpochs(map.size());
-        for (Object o : map.entrySet()) {
-            Map.Entry entry = (Map.Entry) o;
-            List<Object> list = (List<Object>) entry.getKey();
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
+            List<?> list = (List<?>) entry.getKey();
             CacheKey key = new CacheKey(list.get(0), list.get(1));
             Object value = entry.getValue();
             if (value instanceof EntryMeta && ((EntryMeta) value).isNoCache()) {
@@ -279,7 +361,7 @@ public class CaffeineCache_ {
     public static RemovalListener<CacheKey, Object> listener(IFn removalListener) {
         return (k, v, removalCause) -> {
             if (!(v instanceof SpecialPromise)) {
-                removalListener.invoke(k.getId(), k.getArgs(), CacheEntry.unwrap(v), removalCause);
+                removalListener.invoke(k.getId(), k.getArgs(), EntryMeta.unwrap(v), removalCause);
             }
         };
     }

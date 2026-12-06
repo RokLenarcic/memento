@@ -15,7 +15,7 @@ Measurements below were rerun with Criterium 0.4.6, Caffeine 3.2.4, and Java 17.
 ; memento
 (def f-memento (m/memo identity {::m/type ::m/caffeine}))
 ; memento caffeine variable expiry
-(def f-memento-var (m/memo identity {::m/type ::m/caffeine ::m/expiry memento.caffeine.config/meta-expiry}))
+(def f-memento-var (m/memo identity {::m/type ::m/caffeine ::memento.caffeine/expiry memento.caffeine.config/meta-expiry}))
 ; memento lite caffeine (without secondary-index bookkeeping)
 (def f-lite-memento (m/memo identity {::m/type ::m/lite}))
 ```
@@ -218,7 +218,7 @@ Found 1 outliers in 60 samples (1,6667 %)
 #### 1M misses (428 ns per miss)
 
 ```text
-(cc/bench (let [f-memento-var (m/memo identity {::m/type ::m/caffeine ::m/expiry memento.caffeine.config/meta-expiry})]
+(cc/bench (let [f-memento-var (m/memo identity {::m/type ::m/caffeine ::memento.caffeine/expiry memento.caffeine.config/meta-expiry})]
             (reduce #(f-memento-var %2) (range 1000000))))
 Evaluation count : 180 in 60 samples of 3 calls.
              Execution time mean : 427,820875 ms
@@ -236,7 +236,7 @@ Found 1 outliers in 60 samples (1,6667 %)
 #### 1M misses for size 100 LRU cache (197 ns per miss)
 
 ```text
-(cc/bench (let [f-memento-var (m/memo identity {::m/size< 100 ::m/type ::m/caffeine ::m/expiry memento.caffeine.config/meta-expiry})]
+(cc/bench (let [f-memento-var (m/memo identity {::m/size< 100 ::m/type ::m/caffeine ::memento.caffeine/expiry memento.caffeine.config/meta-expiry})]
             (reduce #(f-memento-var %2) (range 1000000))))
 Evaluation count : 360 in 60 samples of 6 calls.
              Execution time mean : 196,713730 ms

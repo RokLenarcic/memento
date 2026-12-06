@@ -31,22 +31,22 @@ public abstract class MultiCache implements ICache {
 
     @Override
     public ICache invalidate(Segment segment) {
-        cache.invalidate(segment);
         upstream.invalidate(segment);
+        cache.invalidate(segment);
         return this;
     }
 
     @Override
     public ICache invalidate(Segment segment, ISeq args) {
-        cache.invalidate(segment, args);
         upstream.invalidate(segment, args);
+        cache.invalidate(segment, args);
         return this;
     }
 
     @Override
     public ICache invalidateAll() {
-        cache.invalidateAll();
         upstream.invalidateAll();
+        cache.invalidateAll();
         return this;
     }
 

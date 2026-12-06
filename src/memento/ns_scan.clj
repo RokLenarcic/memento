@@ -2,7 +2,8 @@
   "Scan loaded namespaces for vars that have meta that
   specifies a cache, and attach cache to those vars."
   {:author "Rok Lenarčič"}
-  (:require [memento.core :as core]))
+  (:require [memento.config :as config]
+            [memento.core :as core]))
 
 (def default-blacklist [#"^clojure\." #"^nrepl\."])
 
@@ -13,10 +14,14 @@
     (not-any? #(re-find % ns-str) black-list)))
 
 (defn memoize-if-configured
-  "If var has :memento.core/cache meta key present, use that as memoization
-  configuration. Returns the var or nil if not memoized."
+  "If var metadata contains :memento.core/type, :memento.core/cache, or
+  :memento.core/tags, memoize the var using its metadata configuration.
+  Returns the var or nil if not memoized."
   [v]
-  (when (::core/cache (meta v)) (core/memo v) v))
+  (let [m (meta v)]
+    (when (or (config/type m) (config/cache m) (config/tags m))
+      (core/memo v)
+      v)))
 
 (defn vars
   [black-list]
@@ -26,12 +31,13 @@
     v))
 
 (defn attach-caches
-  "Scans loaded namespaces and attaches new caches to all vars that have
-  :memento.core/cache key in meta of the var. Returns coll of affected vars.
+  "Scans loaded namespaces and attaches new caches to all vars whose metadata
+  contains :memento.core/type, :memento.core/cache, or :memento.core/tags.
+  Returns coll of affected vars.
 
-  The value of :memento.core/cache meta key is used as conf parameter
-  in memento.core/memo. If :memento.core/mount key is also present, then
-  they are used as cache and conf parameters respectively.
+  Memento config keys at the root of var metadata are split into mount and cache
+  configuration, and an optional :memento.core/cache key may supply an ICache
+  instance or a cache-only configuration map.
 
   Note that ONLY the loaded namespaces are considered.
 

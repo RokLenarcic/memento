@@ -126,14 +126,12 @@ Often you want request-scoped caching but also want to benefit from a long-term 
 ;; Long-term cache for users (1 hour TTL)
 (def user-cache (m/create {mc/type mc/caffeine mc/ttl [1 :h] mc/size< 10000}))
 
-;; Define with tags only - no mc/type
+;; Bind to the long-term cache with :request tag (used outside request scope)
 (m/defmemo get-user
-  {mc/tags [:request]}
+  {mc/tags [:request]
+   mc/cache user-cache}
   [user-id]
   (db/fetch-user user-id))
-
-;; Bind to the long-term cache by default (used outside request scope)
-(m/bind #'get-user {} user-cache)
 
 ;; Middleware that creates a request cache consulting the long-term cache
 (defn wrap-request-cache [handler]
@@ -247,7 +245,7 @@ When combining request-scoped and long-term caches, you have three options:
 ### `consulting` (Most Common for Request Scoping)
 
 ```clojure
-(m/consulting {} long-term-cache)
+(m/consulting {mc/type mc/caffeine} long-term-cache)
 ```
 
 - Check request cache, then long-term cache
@@ -257,7 +255,7 @@ When combining request-scoped and long-term caches, you have three options:
 ### `tiered`
 
 ```clojure
-(m/tiered {} long-term-cache)
+(m/tiered {mc/type mc/caffeine} long-term-cache)
 ```
 
 - Check local, then upstream
@@ -285,18 +283,18 @@ When combining request-scoped and long-term caches, you have three options:
 (def user-cache (m/create {mc/type mc/caffeine mc/ttl [1 :h] mc/size< 10000}))
 (def product-cache (m/create {mc/type mc/caffeine mc/ttl [5 :m] mc/size< 50000}))
 
-;; Cached functions - tags only, no mc/type
+;; Cached functions bound to long-term caches with request tags
 (m/defmemo get-user
-  {mc/tags [:request :user]}
+  {mc/tags [:request :user]
+   mc/cache user-cache}
   [user-id]
   (db/fetch-user user-id))
-(m/bind #'get-user {} user-cache)  ; Bind to long-term cache
 
 (m/defmemo get-product
-  {mc/tags [:request]}
+  {mc/tags [:request]
+   mc/cache product-cache}
   [product-id]
   (db/fetch-product product-id))
-(m/bind #'get-product {} product-cache)
 
 ;; Middleware - provides request-scoped cache that consults long-term
 (defn wrap-request-cache [handler]
@@ -315,8 +313,7 @@ When combining request-scoped and long-term caches, you have three options:
 ```
 
 In this example:
-- Functions are defined with tags but no `mc/type`
-- They're bound to long-term caches (used outside request scope)
+- Functions are bound to long-term caches with `:request` tags (used outside request scope)
 - Within a request, `with-caches` provides a fresh cache that consults the long-term one
 - Repeated calls within a request hit the request cache
 - Long-term caches provide data but aren't modified by request operations

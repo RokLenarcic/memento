@@ -15,7 +15,7 @@ When using `defmemo` or the 2-argument `memo`, you can mix both in a single map 
 
 ### `defmemo` Macro
 
-`defmemo` works just like `defn` - the configuration map is standard Clojure function metadata. You can include any metadata you'd normally use with `defn`, plus the Memento cache settings:
+`defmemo` works just like `defn` - place Memento configuration keys directly in the function's metadata map alongside any standard Clojure metadata. You can also pass a shared `ICache` instance or a cache-only configuration map under `mc/cache`:
 
 ```clojure
 (require '[memento.core :as m]
@@ -48,6 +48,13 @@ When using `defmemo` or the 2-argument `memo`, you can mix both in a single map 
    mc/ttl [5 :m]
    :private true
    :added "1.0"}
+  [user-id]
+  (db/fetch-user user-id))
+
+;; Binding to an existing shared cache or reusable cache-config map via mc/cache
+(m/defmemo get-user
+  {mc/tags [:request]
+   mc/cache user-cache}
   [user-id]
   (db/fetch-user user-id))
 ```
@@ -157,13 +164,15 @@ The function receives the arguments as a sequence:
 ```clojure
 ;; Ignore the first argument (e.g., db connection)
 (m/defmemo get-user
-  {mc/key-fn rest}  ; Cache key is [user-id], not [db-conn user-id]
+  {mc/type mc/caffeine
+   mc/key-fn rest}  ; Cache key is [user-id], not [db-conn user-id]
   [db-conn user-id]
   (db/fetch-user db-conn user-id))
 
 ;; Extract a specific field from a request
 (m/defmemo get-current-user
-  {mc/key-fn #(-> % first :session :user-id)}
+  {mc/type mc/caffeine
+   mc/key-fn #(-> % first :session :user-id)}
   [request]
   (db/fetch-user (-> request :session :user-id)))
 ```
@@ -174,7 +183,8 @@ Like `key-fn`, but receives arguments as separate parameters (like the original 
 
 ```clojure
 (m/defmemo get-user
-  {mc/key-fn* (fn [db-conn user-id] user-id)}
+  {mc/type mc/caffeine
+   mc/key-fn* (fn [db-conn user-id] user-id)}
   [db-conn user-id]
   (db/fetch-user db-conn user-id))
 ```
@@ -189,30 +199,30 @@ Common uses:
 
 ```clojure
 ;; Don't cache error responses
-(defn no-cache-errors [[args] response]
+(defn no-cache-errors [[user-id] response]
   (if (>= (:status response) 400)
     (m/do-not-cache response)
     response))
 
 (m/defmemo get-user
-  {mc/ret-fn no-cache-errors}
+  {mc/type mc/caffeine
+   mc/ret-fn no-cache-errors}
   [user-id]
   (api/fetch-user user-id))
 ```
 
 ### `mc/ret-ex-fn`
 
-Transform exceptions before they are rethrown to both the loading caller and concurrent callers. Receives `[args throwable]`.
+Transform exceptions before they are rethrown to both the loading caller and concurrent callers. Receives `[args throwable]` and must return a `Throwable`. (Exceptions are never cached.)
 
 ```clojure
-;; Don't cache transient errors
-(defn no-cache-transient [[args] ex]
-  (if (transient-error? ex)
-    (m/do-not-cache ex)
-    ex))
+;; Attach call context to thrown exceptions
+(defn contextualize-ex [[user-id] ex]
+  (ex-info "Failed to fetch user" {:user-id user-id} ex))
 
 (m/defmemo get-user
-  {mc/ret-ex-fn no-cache-transient}
+  {mc/type mc/caffeine
+   mc/ret-ex-fn contextualize-ex}
   [user-id]
   (api/fetch-user user-id))
 ```
@@ -223,7 +233,8 @@ Pre-populate the cache with initial entries. Map of `[args] -> value`.
 
 ```clojure
 (m/defmemo get-config
-  {mc/seed {[:database-url] "jdbc:..."
+  {mc/type mc/caffeine
+   mc/seed {[:database-url] "jdbc:..."
             [:api-key] "secret"}}
   [key]
   (load-config key))
@@ -245,14 +256,15 @@ Callback when entries are evicted. Receives `[id key value cause]`.
 (require '[memento.caffeine.config :as mcc])
 
 (m/defmemo get-user
-  {mc/size< 100
+  {mc/type mc/caffeine
+   mc/size< 100
    mcc/removal-listener (fn [id key value cause]
                           (println "Evicted:" key "because" cause))}
   [user-id]
   (db/fetch-user user-id))
 ```
 
-Causes: `:explicit`, `:replaced`, `:collected`, `:expired`, `:size`
+`cause` is a `com.github.benmanes.caffeine.cache.RemovalCause` enum value (`EXPLICIT`, `REPLACED`, `COLLECTED`, `EXPIRED`, `SIZE`).
 
 ### `mcc/weight<` and `mcc/kv-weight`
 
@@ -264,24 +276,12 @@ Weight-based eviction instead of count-based.
                  (count (str value)))}  ; Weight = string length
 ```
 
-### `mcc/weak-values` / `mcc/soft-values`
+### `mcc/soft-values`
 
-Use weak or soft references for cached values. Allows GC to reclaim entries under memory pressure.
+Use soft references for cached values. Allows GC to reclaim entries under memory pressure.
 
 ```clojure
-{mcc/weak-values true}  ; GC can reclaim anytime
 {mcc/soft-values true}  ; GC reclaims only under memory pressure
-```
-
-### `mcc/stats`
-
-Enable cache statistics collection.
-
-```clojure
-{mcc/stats true}
-
-;; Later, retrieve stats
-(m/stats cached-fn)
 ```
 
 ### `mcc/ticker`
@@ -305,11 +305,13 @@ Variable per-entry expiry. See [Advanced Features](advanced.md#variable-expiry).
   (:require [memento.config :as mc]))
 
 (def short-ttl
-  {mc/ttl [1 :m]
+  {mc/type mc/caffeine
+   mc/ttl [1 :m]
    mc/size< 1000})
 
 (def long-ttl
-  {mc/ttl [1 :h]
+  {mc/type mc/caffeine
+   mc/ttl [1 :h]
    mc/size< 10000})
 
 (defn request-scoped [& tags]
@@ -320,7 +322,8 @@ Then use them:
 
 ```clojure
 (m/defmemo get-user
-  (merge cache/long-ttl (cache/request-scoped :user))
+  {mc/cache cache/long-ttl
+   mc/tags [:request :user]}
   [user-id]
   ...)
 ```
@@ -331,7 +334,7 @@ One cache can back multiple functions. This is useful for shared size limits:
 
 ```clojure
 ;; Both functions share the same 10,000 entry limit
-(def user-cache (m/create {mc/size< 10000}))
+(def user-cache (m/create {mc/type mc/caffeine mc/size< 10000}))
 
 (m/bind #'get-user {} user-cache)
 (m/bind #'get-user-preferences {} user-cache)

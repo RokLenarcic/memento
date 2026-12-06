@@ -3,7 +3,9 @@
             [memento.base :as b]
             [memento.config :as mc]
             [memento.core :as core]
-            [clojure.test :refer :all]))
+            [clojure.test :refer :all])
+  (:import (memento.base Segment)
+           (memento.mount TagsUnloader)))
 
 (deftest cache-tags-test
   (testing "Add tags"
@@ -16,7 +18,7 @@
                (m/assoc-cache-tags [::a ::c] 4)
                (m/assoc-cache-tags [::a ::c ::d] 2)))))
   (testing "Remove tags"
-    (is (= #:memento.mount-test{:a #{3 4} :b #{} :c #{3 4} :d #{}}
+    (is (= #:memento.mount-test{:a #{3 4} :c #{3 4}}
            (-> {}
                (m/assoc-cache-tags [::a ::b ::c] 2)
                (m/assoc-cache-tags [::a ::c] 3)
@@ -25,9 +27,11 @@
                (m/dissoc-cache-tags 2))))))
 
 (deftest reify-mount-conf-test
-  (is (= {:a 1 :B 3} (m/reify-mount-conf {:a 1 :B 3})))
-  (is (= {:memento.core/tags [1]} (m/reify-mount-conf 1)))
-  (is (= {:memento.core/tags [1 2 3]} (m/reify-mount-conf [1 2 3]))))
+  (are [input expected] (= expected (m/reify-mount-conf input))
+    {:a 1 :B 3} {:a 1 :B 3}
+    nil {}
+    1 {:memento.core/tags [1]}
+    [1 2 3] {:memento.core/tags [1 2 3]}))
 
 (deftest update-existing-test
   (is (= {:a 1 :b 2} (m/update-existing {:a 1 :b 1} [:b :c] inc))))
@@ -35,17 +39,36 @@
 (deftest split-conf-test
   (are [conf expected] (= expected (m/split-conf conf))
     {mc/tags [:a] mc/type mc/caffeine} [{mc/tags [:a]} {mc/type mc/caffeine}]
+    {mc/bind-mode :keep mc/type mc/caffeine} [{mc/bind-mode :keep} {mc/type mc/caffeine}]
     {mc/ttl 10 mc/size< 5} [{mc/ttl 10} {mc/ttl 10 mc/size< 5}]
     {mc/fade 10} [{mc/fade 10} {mc/fade 10}]
     :tag [:tag {}]
     nil [nil {}]))
 
 (deftest meta-confs-test
-  (are [m expected] (= expected (m/meta-confs m))
-    {mc/cache {mc/tags [:a] mc/size< 5}} [{mc/tags [:a]} {mc/size< 5}]
-    {mc/mount :tag mc/cache {mc/size< 5}} [:tag {mc/size< 5}]
-    {mc/cache :tag} [:tag {}]
-    {} [nil {}]))
+  (let [c (core/create {mc/type mc/caffeine})]
+    (are [meta-map expected] (= expected (m/meta-confs meta-map))
+      {:doc "hi" :private true mc/tags [:a] mc/size< 5 mc/type mc/caffeine}
+      [{mc/tags [:a]} {mc/size< 5 mc/type mc/caffeine}]
+
+      {mc/tags [:a] mc/key-fn rest mc/cache {mc/type mc/caffeine mc/key-fn first}}
+      [{mc/tags [:a] mc/key-fn rest} {mc/type mc/caffeine mc/key-fn first}]
+
+      {mc/tags [:a] mc/ttl 5 mc/cache {mc/type mc/caffeine mc/ttl 60 mc/size< 10}}
+      [{mc/tags [:a] mc/ttl 5} {mc/type mc/caffeine mc/ttl 5 mc/size< 10}]
+
+      {mc/tags [:a] mc/cache c}
+      [{mc/tags [:a]} c]
+
+      {:doc "plain"}
+      [{} {}]
+
+      {}
+      [{} {}])
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot combine an ICache"
+                          (m/meta-confs {mc/cache c mc/size< 5})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"must be an ICache"
+                          (m/meta-confs {mc/cache :invalid})))))
 
 (deftest prim-hinted?-test
   (are [var-meta expected] (= expected (m/prim-hinted? var-meta))
@@ -113,6 +136,55 @@
 
 (core/memo #'odd-even {mc/type mc/caffeine})
 
+(deftest bind-mode-and-mount-edge-cases-test
+  (testing "mc/bind-mode works with 2-arg memo"
+    (let [f1 (core/memo inc {mc/type mc/caffeine})
+          f-keep (core/memo f1 {mc/type mc/caffeine mc/bind-mode :keep})
+          f-new (core/memo f1 {mc/type mc/caffeine mc/bind-mode :new})]
+      (is (= {:kept true :replaced true}
+             {:kept (identical? f1 f-keep)
+              :replaced (and (not (identical? f1 f-new))
+                             (identical? inc (core/memo-unwrap f-new)))}))))
+  (testing "empty tags, nil id, and nil seed are handled safely"
+    (let [f (core/memo inc {mc/type mc/caffeine mc/tags [] mc/id nil mc/seed nil})]
+      (is (= {:result 2
+              :tags []
+              :untagged true}
+             {:result (f 1)
+              :tags (core/tags f)
+              :untagged (instance? memento.mount.UntaggedMountPoint (.getMp ^memento.mount.Cached f))})))))
+
+(deftest segment-equals-hashcode-test
+  (let [s1 (Segment. inc identity :seg {})
+        s2 (.withFn s1 dec)
+        s-null-id (Segment. inc identity nil {})]
+    (is (= {:eq true
+            :hash-eq true
+            :null-id-eq true}
+           {:eq (.equals s1 s2)
+            :hash-eq (= (.hashCode s1) (.hashCode s2))
+            :null-id-eq (.equals s-null-id (.withFn s-null-id dec))}))))
+
+(deftest tagged-mount-point-identity-on-reload-test
+  (let [tag ::reload-identity-tag
+        shared-evt (fn [_ _] nil)
+        cache1 (core/create {mc/type mc/caffeine})
+        cache2 (core/create {mc/type mc/caffeine})
+        mp1 (m/create-mount inc cache1 {mc/tags [tag] mc/id ::same-id mc/evt-fn shared-evt})
+        mp2 (m/create-mount dec cache2 {mc/tags [tag] mc/id ::same-id mc/evt-fn shared-evt})]
+    (try
+      (.run (TagsUnloader. mp1))
+      (is (= {:distinct true
+              :mp1-unloaded true
+              :mp2-cache-preserved true
+              :mp2-tag-preserved #{mp2}}
+             {:distinct (not= mp1 mp2)
+              :mp1-unloaded (core/none-cache? (m/mounted-cache mp1))
+              :mp2-cache-preserved (identical? cache2 (m/mounted-cache mp2))
+              :mp2-tag-preserved (get @m/tags tag)}))
+      (finally
+        (.run (TagsUnloader. mp2))))))
+
 (deftest multi-method-test
   (let [access-count (atom 0)]
     (testing "Allows multimethod utilites"
@@ -134,3 +206,36 @@
       (is (= 1 @access-count))
       (is (= orig-multi-fn (core/memo-unwrap odd-even)))
       (is (= true (core/memoized? odd-even))))))
+
+(deftest wrap-fn-test
+  (testing "mount-level ret-fn and ret-ex-fn handle 0-arg, multi-arg, and variadic fns"
+    (let [f-ret (core/memo (fn [& xs] (vec xs))
+                           {mc/type mc/caffeine
+                            mc/ret-fn (fn [args res] {:args args :res res})})
+          orig-ex (IllegalStateException. "boom")
+          mapped-ex (RuntimeException. "mapped")
+          f-ex (core/memo (fn [x] (if (= x :throw) (throw orig-ex) x))
+                          {mc/type mc/caffeine
+                           mc/ret-ex-fn (fn [args ex]
+                                          (when (= args '(:throw)) mapped-ex))})
+          f-ex-nil (core/memo (fn [_] (throw orig-ex))
+                              {mc/type mc/caffeine
+                               mc/ret-ex-fn (constantly nil)})
+          f-both (core/memo (fn [x] (inc x))
+                            {mc/type mc/caffeine
+                             mc/ret-fn (fn [_ r] (if (= r 2) (throw orig-ex) (* r 10)))
+                             mc/ret-ex-fn (fn [_ _] mapped-ex)})]
+      (is (= {:zero {:args nil :res []}
+              :two {:args '(1 2) :res [1 2]}
+              :ok :ok
+              :mapped true
+              :nil-fallback true
+              :both-ok 30
+              :both-ret-throws true}
+             {:zero (f-ret)
+              :two (f-ret 1 2)
+              :ok (f-ex :ok)
+              :mapped (identical? mapped-ex (try (f-ex :throw) (catch Throwable t t)))
+              :nil-fallback (identical? orig-ex (try (f-ex-nil :x) (catch Throwable t t)))
+              :both-ok (f-both 2)
+              :both-ret-throws (identical? mapped-ex (try (f-both 1) (catch Throwable t t)))})))))

@@ -31,7 +31,7 @@
 (def type
   "Cache setting, type of cache or region that will be instantiated, a keyword.
 
-   The library has two built-ins:
+   The library has three built-ins:
    - memento.core/none
    - memento.core/caffeine
    - memento.core/lite
@@ -160,14 +160,11 @@
    :d TimeUnit/DAYS})
 
 (def cache
-  "The key extracted from object/var meta and used as cache configuration when
-  1-arg memo is called or ns-scan based mounting is performed."
+  "Var metadata key for passing an ICache instance or a cache-configuration map
+  directly when using defmemo, 1-arg memo, or ns-scan. All keys inside this map
+  go directly to the cache configuration (even keys like key-fn/ret-fn/ret-ex-fn
+  that otherwise default to mount configuration when placed at the metadata root)."
   :memento.core/cache)
-
-(def mount
-  "The key extracted from object/var meta and used as mount configuration when
-  1-arg memo is called or ns-scan based mounting is performed."
-  :memento.core/mount)
 
 (def ret-ex-fn
   "Cache and function bind setting, a function that is ran to process the throwable thrown by the function,

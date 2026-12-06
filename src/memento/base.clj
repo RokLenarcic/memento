@@ -1,23 +1,24 @@
 (ns memento.base
   "Memoization library with many features.
 
-  memento.cache introduces Cache protocol that people need to extend when making
-  extensions."
+  memento.base introduces the ICache interface that custom cache backends implement."
   {:author "Rok Lenarčič"}
   (:require [memento.config :as config])
-  (:import (clojure.lang AFn)
-            (memento.base CacheEntry EntryMeta ICache)
+  (:import (clojure.lang AFn RestFn)
+            (memento.base EntryMeta ICache)
             (java.util ArrayList)
             (java.util.concurrent.atomic AtomicBoolean)))
 
 (def absent "Value that signals absent key." EntryMeta/absent)
 
-(defn unwrap-meta [o] (CacheEntry/unwrap o))
+(defn unwrap-meta [o] (EntryMeta/unwrap o))
 
 (def no-cache
   (reify ICache
     (conf [this] {config/type config/none})
-    (cached [this segment args] (unwrap-meta (AFn/applyToHelper (.getF segment) args)))
+    (cached [this segment args]
+      (let [f (.getF segment)]
+        (if (instance? RestFn f) (.applyTo ^RestFn f args) (AFn/applyToHelper f args))))
     (ifCached [this segment args] absent)
     (invalidate [this segment] this)
     (invalidate [this segment args] this)

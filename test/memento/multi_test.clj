@@ -3,7 +3,7 @@
             [memento.base :as b]
             [memento.config :as mc]
             [clojure.test :refer :all])
-  (:import (memento.base CacheKey)))
+  (:import (memento.base CacheKey EntryMeta ICache)))
 
 (def inf-cache {mc/type mc/caffeine})
 
@@ -65,3 +65,149 @@
       (is (= {} (as-map up)))
       (is (= 2 @access-count))
       (is (= 0 @upstream-access-count)))))
+
+(deftest multi-cache-metadata-propagation-test
+  (testing "tiered cache respects do-not-cache in both local and upstream caches"
+    (let [calls (atom 0)
+          local (m/create inf-cache)
+          up (m/create inf-cache)
+          f (m/memo (fn [x]
+                      (let [n (swap! calls inc)]
+                        (if (= x :skip) (m/do-not-cache n) n)))
+                    (m/tiered local up))]
+      (is (= {:first 1 :second 2 :local {} :up {}}
+             {:first (f :skip)
+              :second (f :skip)
+              :local (as-map local)
+              :up (as-map up)}))))
+  (testing "tiered cache propagates secondary IDs to local cache on miss and on upstream hit"
+    (let [calls (atom 0)
+          local1 (m/create inf-cache)
+          local2 (m/create inf-cache)
+          up (m/create inf-cache)
+          f1 (m/memo (fn [x] (m/with-sec-id [x (swap! calls inc)] [:tiered x]))
+                     {mc/id :shared-tiered}
+                     (m/tiered local1 up))
+          f2 (m/memo (fn [x] (m/with-sec-id [x (swap! calls inc)] [:tiered x]))
+                     {mc/id :shared-tiered}
+                     (m/tiered local2 up))]
+      (is (= [[1 1] [1 1]] [(f1 1) (f2 1)]))
+      (m/memo-clear-sec-id! [:tiered 1])
+      (is (= {:local1 {} :local2 {} :up {} :reloaded [1 2]}
+             {:local1 (as-map local1)
+              :local2 (as-map local2)
+              :up (as-map up)
+              :reloaded (f2 1)}))))
+  (testing "consulting cache propagates secondary IDs when copying from upstream"
+    (let [calls (atom 0)
+          up (m/create inf-cache)
+          local (m/create inf-cache)
+          up-fn (m/bind (fn [x] (m/with-sec-id [x (swap! calls inc)] [:consult x]))
+                        {mc/id :shared-consult}
+                        up)
+          consult-fn (m/bind (fn [x] (m/with-sec-id [x (swap! calls inc)] [:consult x]))
+                             {mc/id :shared-consult}
+                             (m/create (m/consulting local up)))]
+      (is (= [1 1] (up-fn 1)))
+      (is (= [1 1] (consult-fn 1)))
+      (m/memo-clear-sec-id! [:consult 1])
+      (is (= {:local {} :up {} :reloaded [1 2]}
+             {:local (as-map local)
+              :up (as-map up)
+              :reloaded (consult-fn 1)}))))
+  (testing "if-cached and no-cache unwrap metadata at the mount boundary"
+    (let [f-sec (m/memo (fn [x] (m/with-sec-id {:x x} [:k x])) inf-cache)
+          f-tiered (m/memo (fn [x] (m/with-sec-id {:x x} [:k x])) (m/tiered inf-cache inf-cache))
+          f-none (m/memo (fn [x] (if (= x :skip) (m/do-not-cache :raw) (m/with-sec-id {:x x} [:k x])))
+                         {mc/type mc/none})
+          local (m/create inf-cache)
+          f-tiered-none (m/memo (fn [x] (if (= x :skip) (m/do-not-cache :raw) (m/with-sec-id {:x x} [:none x])))
+                                (m/tiered local b/no-cache))]
+      (is (= {:sec {:x 1}
+              :sec-if-cached {:x 1}
+              :tiered {:x 2}
+              :tiered-if-cached {:x 2}
+              :none-skip :raw
+              :none-sec {:x 3}
+              :tiered-none-skip :raw
+              :tiered-none-sec {:x 4}
+              :local-before-clear {[4] {:x 4}}
+              :local-after-clear {}}
+             (let [sec (f-sec 1)
+                   tiered (f-tiered 2)
+                   tiered-none-skip (f-tiered-none :skip)
+                   tiered-none-sec (f-tiered-none 4)
+                   local-before (as-map local)]
+               (m/memo-clear-sec-id! [:none 4])
+               {:sec sec
+                :sec-if-cached (m/if-cached [v (f-sec 1)] v :miss)
+                :tiered tiered
+                :tiered-if-cached (m/if-cached [v (f-tiered 2)] v :miss)
+                :none-skip (f-none :skip)
+                :none-sec (f-none 3)
+                :tiered-none-skip tiered-none-skip
+                :tiered-none-sec tiered-none-sec
+                :local-before-clear local-before
+                :local-after-clear (as-map local)})))))
+  (testing "custom ICache composed in front of Caffeine observes EntryMeta on upstream hits"
+    (let [seen (atom nil)
+          up (m/create inf-cache)
+          probe-cache (reify ICache
+                        (conf [_] {})
+                        (cached [_ segment args]
+                          (let [res (apply (.getF segment) args)]
+                            (reset! seen {:entry-meta? (instance? EntryMeta res)
+                                          :no-cache? (when (instance? EntryMeta res) (.isNoCache ^EntryMeta res))
+                                          :sec-ids (when (instance? EntryMeta res) (.getSecIds ^EntryMeta res))
+                                          :val (EntryMeta/unwrap res)})
+                            res))
+                        (ifCached [_ _ _] b/absent)
+                        (invalidate [this _] this)
+                        (invalidate [this _ _] this)
+                        (invalidateAll [this] this)
+                        (addEntries [this _ _] this)
+                        (asMap [_] {})
+                        (asMap [_ _] {}))
+          up-fn (m/bind (fn [x] (m/with-sec-id {:x x} [:probe x])) {mc/id :probe-id} up)
+          tiered-fn (m/bind (fn [x] (m/with-sec-id {:x x} [:probe x]))
+                            {mc/id :probe-id}
+                            (m/create (m/tiered probe-cache up)))]
+      (is (= {:x 7} (up-fn 7)))
+      (is (= {:returned {:x 7}
+              :seen {:entry-meta? true
+                     :no-cache? false
+                     :sec-ids #{[:probe 7]}
+                     :val {:x 7}}}
+             {:returned (tiered-fn 7)
+              :seen @seen})))))
+
+(deftest multi-cache-arity-test
+  (let [tiered-f (m/memo (fn [& xs] (vec xs)) (m/tiered inf-cache inf-cache))
+        consulting-f (m/memo (fn [& xs] (vec xs)) (m/consulting inf-cache inf-cache))]
+    (are [f] (= [[] [1] [1 2 3]]
+                [(f) (f 1) (f 1 2 3)])
+      tiered-f
+      consulting-f)))
+
+(deftest multi-cache-invalidation-order-test
+  (let [events (atom [])
+        recording-cache (fn [label]
+                          (reify ICache
+                            (conf [_] {})
+                            (cached [_ _ _] nil)
+                            (ifCached [_ _ _] b/absent)
+                            (invalidate [this _] (swap! events conj [label :segment]) this)
+                            (invalidate [this _ _] (swap! events conj [label :key]) this)
+                            (invalidateAll [this] (swap! events conj [label :all]) this)
+                            (addEntries [this _ _] this)
+                            (asMap [_] {})
+                            (asMap [_ _] {})))
+        cache (m/create (m/tiered (recording-cache :local) (recording-cache :upstream)))
+        f (m/bind identity {} cache)]
+    (m/memo-clear! f 1)
+    (m/memo-clear! f)
+    (m/memo-clear-cache! cache)
+    (is (= [[:upstream :key] [:local :key]
+            [:upstream :segment] [:local :segment]
+            [:upstream :all] [:local :all]]
+           @events))))

@@ -35,8 +35,7 @@ A Clojure memoization library with **scoped caching** and **smart invalidation**
 | [Tiered caches](doc/advanced.md#tiered-caching) | No | No | Yes | Yes |
 | [Shared cache across functions](doc/advanced.md#shared-caches-across-functions) | No | No | Yes | Yes |
 | [Weight-based eviction](doc/advanced.md#weight-based-eviction) | No | No | Yes | Yes |
-| [Weak/soft values](doc/advanced.md#weaksoft-references) | No | No | Yes | Yes |
-| [Statistics](doc/advanced.md#cache-statistics) | No | No | Yes | Yes |
+| [Soft values](doc/advanced.md#soft-references) | No | No | Yes | Yes |
 | [Removal listeners](doc/advanced.md#removal-listener) | No | No | Yes | Yes |
 
 For `core memoize`, availability depends on the cache constructor used, such as
@@ -99,7 +98,7 @@ Requires Java 11+.
 
 ### Using `defmemo`
 
-`defmemo` works just like `defn` - the map is standard function metadata:
+`defmemo` works just like `defn` - place Memento configuration keys directly in the function metadata:
 
 ```clojure
 (require '[memento.core :as m]

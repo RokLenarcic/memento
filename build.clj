@@ -13,7 +13,7 @@
 (defn compile-java [{:keys [basis class-dir target] :as opts}]
   (-> opts
       add-defaults
-      (assoc :javac-opts ["-source" "11" "-target" "11"]
+      (assoc :javac-opts ["--release" "11"]
              :basis     (bb/default-basis basis)
              :src-dirs [java-src-dir]
              :class-dir (bb/default-class-dir class-dir target))

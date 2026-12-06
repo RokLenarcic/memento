@@ -4,10 +4,16 @@
 
 - `defmemo` now defines the var with the memoized function in a single `def`, instead of
   defining the plain function and then rebinding the var root with `alter-var-root`.
-  The `::m/cache`/`::m/mount` config forms are evaluated once and the evaluated values
-  are stored in var meta. All other `defn` metadata (docstring, arglists, type hints) is kept.
+  Memento config forms are evaluated once and the evaluated values are stored in var meta.
+  All other `defn` metadata (docstring, arglists, type hints) is kept.
+- `defmemo`, 1-arg `memo`, and `ns-scan` now read Memento configuration keys directly from
+  the root of var metadata (e.g. `{mc/type mc/caffeine mc/ttl [5 :m] mc/tags [:request]}`).
+  `mc/cache` (`:memento.core/cache`) is reserved for passing an `ICache` instance or a
+  cache-only configuration map; `mc/mount` (`:memento.core/mount`) has been removed.
+  `ns-scan/attach-caches` matches vars with `mc/type`, `mc/cache`, or `mc/tags` metadata.
 - `defmemo` throws at macro expansion time on primitive (`long`/`double`) type hints,
   because memoized functions cannot implement the primitive invoke interfaces.
+- Removed `mcc/stats`, `memento.caffeine/stats`, and `mcc/weak-values`.
 
 ## 3.0.89
 

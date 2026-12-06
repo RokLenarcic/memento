@@ -1,6 +1,7 @@
 package memento.mount;
 
 import clojure.lang.*;
+import memento.base.EntryMeta;
 import memento.base.ICache;
 import memento.base.Segment;
 
@@ -82,7 +83,7 @@ public class CachedFn extends AFunction implements IMountPoint, Cached {
 
     @Override
     public Object call() {
-        return mp.mountedCache().cached(segment, ArraySeq.create());
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create()));
     }
 
     @Override
@@ -92,107 +93,107 @@ public class CachedFn extends AFunction implements IMountPoint, Cached {
 
     @Override
     public Object invoke() {
-        return mp.mountedCache().cached(segment, ArraySeq.create());
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create()));
     }
 
     @Override
     public Object invoke(Object arg1) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4, Object arg5) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4, Object arg5, Object arg6) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4, Object arg5, Object arg6, Object arg7) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4, Object arg5, Object arg6, Object arg7, Object arg8) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4, Object arg5, Object arg6, Object arg7, Object arg8, Object arg9) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4, Object arg5, Object arg6, Object arg7, Object arg8, Object arg9, Object arg10) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4, Object arg5, Object arg6, Object arg7, Object arg8, Object arg9, Object arg10, Object arg11) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4, Object arg5, Object arg6, Object arg7, Object arg8, Object arg9, Object arg10, Object arg11, Object arg12) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4, Object arg5, Object arg6, Object arg7, Object arg8, Object arg9, Object arg10, Object arg11, Object arg12, Object arg13) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4, Object arg5, Object arg6, Object arg7, Object arg8, Object arg9, Object arg10, Object arg11, Object arg12, Object arg13, Object arg14) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4, Object arg5, Object arg6, Object arg7, Object arg8, Object arg9, Object arg10, Object arg11, Object arg12, Object arg13, Object arg14, Object arg15) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4, Object arg5, Object arg6, Object arg7, Object arg8, Object arg9, Object arg10, Object arg11, Object arg12, Object arg13, Object arg14, Object arg15, Object arg16) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4, Object arg5, Object arg6, Object arg7, Object arg8, Object arg9, Object arg10, Object arg11, Object arg12, Object arg13, Object arg14, Object arg15, Object arg16, Object arg17) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16, arg17));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16, arg17)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4, Object arg5, Object arg6, Object arg7, Object arg8, Object arg9, Object arg10, Object arg11, Object arg12, Object arg13, Object arg14, Object arg15, Object arg16, Object arg17, Object arg18) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16, arg17, arg18));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16, arg17, arg18)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4, Object arg5, Object arg6, Object arg7, Object arg8, Object arg9, Object arg10, Object arg11, Object arg12, Object arg13, Object arg14, Object arg15, Object arg16, Object arg17, Object arg18, Object arg19) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16, arg17, arg18, arg19));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16, arg17, arg18, arg19)));
     }
 
     @Override
     public Object invoke(Object arg1, Object arg2, Object arg3, Object arg4, Object arg5, Object arg6, Object arg7, Object arg8, Object arg9, Object arg10, Object arg11, Object arg12, Object arg13, Object arg14, Object arg15, Object arg16, Object arg17, Object arg18, Object arg19, Object arg20) {
-        return mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16, arg17, arg18, arg19, arg20));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16, arg17, arg18, arg19, arg20)));
     }
 
     @Override
@@ -219,12 +220,12 @@ public class CachedFn extends AFunction implements IMountPoint, Cached {
         allArgs[17] = arg18;
         allArgs[18] = arg19;
         allArgs[19] = arg20;
-        return mp.mountedCache().cached(segment, ArraySeq.create(allArgs));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, ArraySeq.create(allArgs)));
     }
 
     @Override
     public Object applyTo(ISeq arglist) {
-        return mp.mountedCache().cached(segment, arglist);
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, arglist));
     }
 
     public IMountPoint getMp() {

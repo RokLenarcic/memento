@@ -30,12 +30,10 @@ Memento provides three combining strategies:
 (def local-cache (m/create {mc/type mc/caffeine mc/size< 100 mc/ttl [1 :m]}))
 (def redis-cache (create-redis-cache))  ; Hypothetical Redis implementation
 
-(m/defmemo get-user 
-  {mc/type mc/caffeine}
-  [user-id]
+(defn get-user [user-id]
   (db/fetch-user user-id))
 
-(m/bind #'get-user {} (m/tiered local-cache redis-cache))
+(m/bind #'get-user {} (m/create (m/tiered local-cache redis-cache)))
 ```
 
 #### `m/consulting` - Local Updated Only
@@ -61,21 +59,17 @@ Best for request-scoped caching (see [Scoped Caching Guide](scoped-caching.md)).
 - Use when: Local has pre-loaded/fixed data
 
 ```clojure
-;; Pre-loaded cache with default values
-(def defaults-cache 
-  (m/create {mc/type mc/caffeine
-             mc/seed {[:theme] "light"
-                      [:language] "en"}}))
-
+(def defaults-cache (m/create {mc/type mc/caffeine}))
 (def user-prefs-cache (m/create {mc/type mc/caffeine mc/ttl [1 :h]}))
 
-(m/defmemo get-preference 
-  {mc/type mc/caffeine}
-  [key]
+(defn get-preference [key]
   (db/fetch-preference key))
 
 ;; Check defaults first, fall back to user preferences
-(m/bind #'get-preference {} (m/daisy defaults-cache user-prefs-cache))
+(m/bind #'get-preference
+        {mc/seed {[:theme] "light"
+                  [:language] "en"}}
+        (m/create (m/daisy defaults-cache user-prefs-cache)))
 ```
 
 ### Invalidation in Tiered Caches
@@ -245,22 +239,23 @@ Implement `memento.caffeine.Expiry`:
 ;; - Server errors (5xx): cache briefly to avoid hammering a failing service
 (def service-response-expiry
   (reify Expiry
-    (ttl [this segment key response]
+    (ttl [this conf key response]
       (if (>= (:status response) 500)
         [5 :m]     ; Errors: cache 5 minutes, then retry
         [1 :h]))   ; Success: cache 1 hour
-    (fade [this segment key value]
+    (fade [this conf key value]
       nil)))
 
 (m/defmemo call-downstream-service
-  {mcc/expiry service-response-expiry}
+  {mc/type mc/caffeine
+   mcc/expiry service-response-expiry}
   [endpoint]
   (http/get endpoint))
 ```
 
 The `Expiry` interface has two methods:
-- `ttl [this segment key value]` - Return TTL duration or nil
-- `fade [this segment key value]` - Return fade duration or nil
+- `ttl [this conf key value]` - Return TTL duration or nil
+- `fade [this conf key value]` - Return fade duration or nil
 
 Return `nil` to use the cache's base `ttl` or `fade` setting.
 
@@ -273,7 +268,8 @@ A built-in implementation reads expiry from value metadata:
 
 ;; OAuth tokens - cache until they expire
 (m/defmemo get-access-token
-  {mcc/expiry mcc/meta-expiry}
+  {mc/type mc/caffeine
+   mcc/expiry mcc/meta-expiry}
   [client-id]
   (let [token (oauth/fetch-token client-id)
         expires-in (:expires_in token)]  ; seconds until expiry
@@ -294,14 +290,17 @@ Automatically attach caches to annotated functions across namespaces.
   (:require [memento.core :as m]
             [memento.config :as mc]))
 
-;; Add ::m/cache to function metadata
-(defn ^{::m/cache {mc/ttl [5 :m]}} get-user
+;; Add Memento config keys directly to function metadata
+(defn get-user
+  {mc/type mc/caffeine
+   mc/ttl [5 :m]}
   [user-id]
   (db/fetch-user user-id))
 
-;; Or use defn's metadata syntax
 (defn get-user-orders
-  {::m/cache {mc/ttl [10 :m] mc/tags [:user]}}
+  {mc/type mc/caffeine
+   mc/ttl [10 :m]
+   mc/tags [:user]}
   [user-id]
   (db/fetch-orders user-id))
 ```
@@ -315,13 +314,13 @@ Automatically attach caches to annotated functions across namespaces.
 (ns-scan/attach-caches)
 ```
 
-This finds all vars with `::m/cache` metadata and calls `m/memo` on them.
+This finds all vars whose metadata has `mc/type`, `mc/cache`, or `mc/tags` and calls `m/memo` on them.
 
 ### Options
 
 ```clojure
-;; Custom namespace filter (default excludes clojure.* and nrepl.*)
-(ns-scan/attach-caches {:blacklist #"^(clojure|nrepl|myapp\.internal)\..*"})
+;; Custom namespace blacklist (seq of regexes; default excludes clojure.* and nrepl.*)
+(ns-scan/attach-caches [#"^clojure\." #"^nrepl\." #"^myapp\.internal\."])
 ```
 
 ### When to Use
@@ -338,7 +337,7 @@ One cache can back multiple functions, sharing size limits:
 
 ```clojure
 ;; Single cache with 10,000 entry limit
-(def user-data-cache (m/create {mc/size< 10000}))
+(def user-data-cache (m/create {mc/type mc/caffeine mc/size< 10000}))
 
 ;; Both functions share the cache
 (m/bind #'get-user {} user-data-cache)
@@ -378,7 +377,8 @@ Instead of counting entries, evict based on total weight:
 (require '[memento.caffeine.config :as mcc])
 
 (m/defmemo get-document
-  {mcc/weight< 100000000  ; 100MB total
+  {mc/type mc/caffeine
+   mcc/weight< 100000000  ; 100MB total
    mcc/kv-weight (fn [id key value]
                    (count (:content value)))}  ; Weight = content size
   [doc-id]
@@ -387,22 +387,17 @@ Instead of counting entries, evict based on total weight:
 
 Useful when cached values have highly variable sizes.
 
-## Weak/Soft References
+## Soft References
 
 Allow GC to reclaim cached values under memory pressure:
 
 ```clojure
 (require '[memento.caffeine.config :as mcc])
 
-;; Weak values - GC can reclaim anytime
-(m/defmemo get-large-object
-  {mcc/weak-values true}
-  [id]
-  (load-large-object id))
-
-;; Soft values - GC reclaims only under memory pressure
+;; Soft values - GC reclaims under memory pressure
 (m/defmemo get-medium-object
-  {mcc/soft-values true}
+  {mc/type mc/caffeine
+   mcc/soft-values true}
   [id]
   (load-medium-object id))
 ```
@@ -418,35 +413,17 @@ Get notified when entries are evicted:
 
 ```clojure
 (require '[memento.caffeine.config :as mcc])
+(import '[com.github.benmanes.caffeine.cache RemovalCause])
 
 (m/defmemo get-resource
-  {mc/size< 100
+  {mc/type mc/caffeine
+   mc/size< 100
    mcc/removal-listener (fn [id key value cause]
                           (println "Evicted" key "because" cause)
-                          (when (= cause :explicit)
+                          (when (= cause RemovalCause/EXPLICIT)
                             (cleanup-resource value)))}
   [resource-id]
   (acquire-resource resource-id))
 ```
 
-Causes: `:explicit`, `:replaced`, `:collected`, `:expired`, `:size`
-
-## Cache Statistics
-
-Enable and retrieve cache statistics:
-
-```clojure
-(require '[memento.caffeine.config :as mcc])
-
-(m/defmemo get-user
-  {mcc/stats true}
-  [user-id]
-  (db/fetch-user user-id))
-
-;; After some usage...
-(m/stats get-user)
-;; => {:hit-count 1523
-;;     :miss-count 234
-;;     :eviction-count 12
-;;     ...}
-```
+`cause` is a `com.github.benmanes.caffeine.cache.RemovalCause` enum value (`EXPLICIT`, `REPLACED`, `COLLECTED`, `EXPIRED`, `SIZE`).

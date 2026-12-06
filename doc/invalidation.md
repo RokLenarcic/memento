@@ -391,11 +391,15 @@ The hardest concurrency challenge with caching is **invalidating call trees** - 
 Consider this scenario:
 
 ```clojure
-(m/defmemo get-user-summary [user-id]    ; Calls get-user-details
+(m/defmemo get-user-summary
+  {mc/type mc/caffeine}
+  [user-id]    ; Calls get-user-details
   (let [details (get-user-details user-id)]
     (summarize details)))
 
-(m/defmemo get-user-details [user-id]    ; Lower-level cache
+(m/defmemo get-user-details
+  {mc/type mc/caffeine}
+  [user-id]    ; Lower-level cache
   (db/fetch-user user-id))
 ```
 
