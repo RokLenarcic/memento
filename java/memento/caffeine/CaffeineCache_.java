@@ -114,6 +114,28 @@ public class CaffeineCache_ implements ICache {
         return entry.hasSecIds() ? entry : entry.getV();
     }
 
+    private Object transformResult(ISeq args, Object result) {
+        if (!(result instanceof EntryMeta)) {
+            return retFn.invoke(args, result);
+        }
+        EntryMeta original = (EntryMeta) result;
+        Object transformed = retFn.invoke(args, original.getV());
+        if (!(transformed instanceof EntryMeta)) {
+            return EntryMeta.of(transformed, original.isNoCache(), original.getSecIds());
+        }
+        EntryMeta metadata = (EntryMeta) transformed;
+        IPersistentSet ids = metadata.getSecIds();
+        if (!metadata.hasSecIds()) {
+            ids = original.getSecIds();
+        } else if (original.hasSecIds()) {
+            ids = ids instanceof PersistentHashSet ? ids : PersistentHashSet.create(ids.seq());
+            for (ISeq remaining = original.getSecIds().seq(); remaining != null; remaining = remaining.next()) {
+                ids = (IPersistentSet) ids.cons(remaining.first());
+            }
+        }
+        return EntryMeta.of(metadata.getV(), original.isNoCache() || metadata.isNoCache(), ids);
+    }
+
     @Override
     public Object cached(Segment segment, ISeq args) {
         return cached(segment, args, null);
@@ -176,7 +198,7 @@ public class CaffeineCache_ implements ICache {
                             result = loader.apply(segment, args);
                         }
                         if (retFn != null) {
-                            result = retFn.invoke(args, result);
+                            result = transformResult(args, result);
                         }
                         if (result instanceof EntryMeta) {
                             EntryMeta metadata = (EntryMeta) result;

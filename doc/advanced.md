@@ -257,7 +257,19 @@ The `Expiry` interface has two methods:
 - `ttl [this conf key value]` - Return TTL duration or nil
 - `fade [this conf key value]` - Return fade duration or nil
 
-Return `nil` to use the cache's base `ttl` or `fade` setting.
+The `conf` argument is the cache configuration. Settings on an individual mount do not override its TTL and fade defaults.
+
+### TTL and Fade Precedence
+
+Variable expiry tracks one deadline per entry. **On creation or replacement**, Caffeine uses the first available duration in this order:
+
+1. The duration returned by `Expiry.ttl`.
+2. The duration returned by `Expiry.fade`.
+3. The configured cache-level TTL or fade, whichever is shorter if both are set.
+
+**On access**, a duration returned by `Expiry.fade` supplies the new remaining duration. If that callback returns `nil`, the cache-level fade applies, but is capped at the remaining duration when `Expiry.ttl` returns a custom TTL. If there is no custom or cache-level fade, the deadline stays the same. Caffeine can skip small adjustments to the deadline on reads.
+
+For example, with a custom TTL of 10 seconds and a custom fade of 4 seconds, an unread entry expires after 10 seconds. A read 3 seconds after the write moves the deadline to second 7. A read at second 9 instead moves it to second 13. The custom TTL sets the initial deadline; it does not cap a later deadline set by custom fade.
 
 ### Using Metadata
 
@@ -277,7 +289,7 @@ A built-in implementation reads expiry from value metadata:
       {mc/ttl [(- expires-in 60) :s]}))) ; refresh 1 minute early
 ```
 
-Set `mc/ttl` and/or `mc/fade` in metadata to control expiry.
+Set `mc/ttl` and/or `mc/fade` in the returned value's metadata to control expiry for that entry.
 
 ## Namespace Scanning
 

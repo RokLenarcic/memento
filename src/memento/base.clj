@@ -87,15 +87,17 @@
 
 (defn start-secondary-invalidation-all!
   "Start a secondary-index invalidation on every registered cache backend type.
+   An empty collection of IDs does not call any backends.
 
    Returns a single-use function of one boolean: true finalizes the invalidation and
    ends the lockout, false ends the lockout without invalidating. See
    memento.core/start-invalidation! for the caller-facing contract."
   [sec-ids]
   (let [failures (ArrayList.)
-        cache-types (disj (into (set (keys (methods start-secondary-invalidation!)))
-                                (keys (methods finalize-invalidation!)))
-                          :default)
+        cache-types (when (seq sec-ids)
+                      (disj (into (set (keys (methods start-secondary-invalidation!)))
+                                  (keys (methods finalize-invalidation!)))
+                            :default))
         started (into [] (keep #(start-invalidator failures sec-ids %)) cache-types)
         completed (AtomicBoolean.)]
     (when (seq failures)

@@ -191,6 +191,32 @@
       (advance-ms! now 2100)
       (is (= {} (m/as-map c))))))
 
+(deftest unread-entry-uses-custom-ttl-before-fade-test
+  (are [cache-options value-meta]
+      (let [[now conf] (with-ticker (merge inf {mcc/expiry mcc/meta-expiry} cache-options))
+            f (m/memo #(with-meta {:value %} (assoc value-meta mc/ttl 10)) conf)]
+        (f :unread)
+        (advance-ms! now 3000)
+        (let [before-ttl (m/as-map f)]
+          (advance-ms! now 7500)
+          (= [{[:unread] {:value :unread}} {}]
+             [before-ttl (m/as-map f)])))
+    {}          {mc/fade 2}
+    {mc/fade 2} {}))
+
+(deftest custom-fade-can-extend-past-custom-ttl-test
+  (let [[now conf] (with-ticker (assoc inf mcc/expiry mcc/meta-expiry))
+        f (m/memo (fn [_] (with-meta {:loaded-at @now} {mc/ttl 10 mc/fade 4})) conf)
+        initial (f :entry)]
+    ;; Move the deadline from 10s to 13s, beyond Caffeine's expiry update tolerance.
+    (advance-ms! now 9000)
+    (let [hit (f :entry)]
+      (advance-ms! now 2500)
+      (let [after-ttl (m/as-map f)]
+        (advance-ms! now 1600)
+        (is (= [initial {[:entry] initial} {}]
+               [hit after-ttl (m/as-map f)]))))))
+
 ;; ---------------------------------------------------------------------------
 ;; meta-expiry: fallback for non-IObj values and IObj values without metadata
 ;; ---------------------------------------------------------------------------

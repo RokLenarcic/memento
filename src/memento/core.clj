@@ -47,7 +47,9 @@
    :memento.core/id, :memento.core/key-fn, :memento.core/key-fn*,
    :memento.core/ret-fn, :memento.core/ret-ex-fn, :memento.core/tags,
    :memento.core/evt-fn, and :memento.core/seed. Backends may also use
-   mount settings such as :memento.core/ttl and :memento.core/fade."
+   mount settings such as :memento.core/ttl and :memento.core/fade.
+
+   Vars with primitive type hints (long, double) are not supported."
   [fn-or-var mount-conf cache]
   (when-not (instance? ICache cache)
     (throw (IllegalArgumentException. "Argument should implement memento.base.ICache")))
@@ -120,16 +122,18 @@
            (mount/bind-var-fn ~named-init (var ~(with-meta name-sym nil)) ~conf-map))))))
 
 (defn active-cache
-  "Return Cache instance from the function, if present."
+  "Return the active cache of a memoized function or Var, if present."
   [f] (some-> (mount/mount-point f) mount/mounted-cache))
 
 (defn memoized?
-  "Returns true if function is memoized."
-  [f] (instance? Cached f))
+  "Return true if f is a memoized function or a Var currently bound to one."
+  [f] (instance? Cached (mount/var-value f)))
 
 (defn memo-unwrap
-  "Takes a function and returns an uncached function."
-  [f] (if (instance? Cached f) (.getOriginalFn ^Cached f) f))
+  "Return the original function for a memoized function or Var. Otherwise return f."
+  [f]
+  (let [value (mount/var-value f)]
+    (if (instance? Cached value) (.getOriginalFn ^Cached value) f)))
 
 (defn memo-clear-cache!
   "Invalidate all entries in Cache. Returns cache."
@@ -144,7 +148,7 @@
   (= cache base/no-cache))
 
 (defn memo-clear!
-  "Invalidate entries for memoized function f in its active cache.
+  "Invalidate entries for the memoized function or Var f in its active cache.
    With arguments, invalidate only the matching entry. Returns f."
   ([f]
    (when-let [^IMountPoint mp (mount/mount-point f)] (.invalidateAll mp))
@@ -154,7 +158,7 @@
    f))
 
 (defn memo-add!
-  "Add map's entries to the cache. The keys are argument-lists.
+  "Add entries to the active cache of memoized function or Var f. The keys are argument lists.
 
   Returns f."
   [f m]
@@ -162,12 +166,12 @@
   f)
 
 (defn as-map
-  "Return a map representation of the memoized entries on this function."
+  "Return a map of the cached entries for a memoized function or Var."
   [f]
   (when-let [^IMountPoint mp (mount/mount-point f)] (.asMap mp)))
 
 (defn tags
-  "Return tags of the memoized function."
+  "Return tags of a memoized function or Var."
   [f]
   (when-let [^IMountPoint mp (mount/mount-point f)] (.getTags mp)))
 
@@ -184,11 +188,10 @@
     (vec (.keySet m))))
 
 (defn fire-event!
-  "Fire an event payload to the single cached function or all tagged functions, if tag
-  is provided."
+  "Fire an event to a memoized function or Var, or to all functions with the given tag."
   [f-or-tag evt]
-  (if (instance? IMountPoint f-or-tag)
-    (.handleEvent ^IMountPoint f-or-tag evt)
+  (if-let [^IMountPoint mp (mount/mount-point f-or-tag)]
+    (.handleEvent mp evt)
     (run! #(.handleEvent ^IMountPoint % evt) (mounts-by-tag f-or-tag))))
 
 (declare start-invalidation!)
@@ -207,7 +210,9 @@
 
    Returns a single-use function accepting a boolean. Call it with true after the
    underlying change succeeds to invalidate matching entries and end the lockout;
-   call it with false to end the lockout without invalidating.
+   call it with false to end the lockout without invalidating. With no IDs, the
+   returned function is still single-use, but no backends are contacted. A single
+   nil argument is a secondary ID.
 
    While the lockout is open, a call to a memoized function whose result carries a
    locked-out secondary ID blocks until the lockout ends, then loads fresh data.
@@ -228,7 +233,8 @@
   "Run body while matching secondary IDs are locked out.
 
    Invalidates matching entries after body returns normally. If body throws, ends
-   the lockout without invalidating and rethrows the original exception.
+   the lockout without invalidating and rethrows the original exception. An empty
+   ID collection runs body without starting an invalidation.
 
    Callers of memoized functions whose results carry these secondary IDs block until
    body completes, then load fresh data. Body itself must therefore not call such a
@@ -252,6 +258,7 @@
 
 (defn update-tag-caches!
   "For each memoized function with the specified tag, set the Cache used by the fn to (cache-fn current-cache).
+  cache-fn must return an ICache instance. Root caches are updated individually.
 
   Cache update function is run on each
   memoized function (mount point), so if one cache is backing multiple functions, the cache update function is called
@@ -265,6 +272,7 @@
 
 (defmacro with-caches
   "Within the block, each memoized function with the specified tag has its cache updated by cache-fn.
+  cache-fn must return an ICache instance.
 
   The values are bound within the block as a thread local binding. Cache update function is run on each
   memoized function (mount point), so if one cache is backing multiple functions, the cache update function is called
@@ -343,7 +351,7 @@
   "Like if-let, but then clause is executed if the call in the binding is cached, with the binding symbol
   being bound to the cached value.
 
-  This assumes that the top form in bindings is a call of cached function, generating an error otherwise.
+  The top form in bindings must call a memoized function or a Var bound to one, or this throws.
 
   e.g. (if-cached [my-val (my-cached-fn arg1)] ...)"
   ([bindings then]

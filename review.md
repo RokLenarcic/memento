@@ -6,11 +6,9 @@ The Java/Clojure split keeps the hot call path short, and `SpecialPromise`, `Inv
 
 ## 1. Bugs and Concurrency Races
 
-### 1.1. Empty invalidation throws `NullPointerException`
+### 1.1. Empty invalidation threw `NullPointerException` — Addressed
 
-In [`src/memento/core.clj:227–228, 244`](src/memento/core.clj#L227), `(m/start-invalidation!)` and `(m/with-invalidation [] :ok)` pass `nil` as the variadic sequence of IDs. [`InvalidationTimeline.toImmutableSet`](java/memento/base/InvalidationTimeline.java#L203) then calls `ids.iterator()` on `null`. This also affects dynamic ID collections that happen to be empty. The timeline already accepts an empty iterable as a no-op.
-
-Normalize the empty argument sequence before dispatch, and consider making the Java utility accept `null` as empty. Preserve `(m/start-invalidation! nil)` as an invalidation for the single valid secondary ID `nil`.
+[`start-secondary-invalidation-all!`](src/memento/base.clj#L88) skips backend dispatch for an empty set of IDs while preserving the single-use completion function. [`InvalidationTimeline.startInvalidation`](java/memento/base/InvalidationTimeline.java#L76) also accepts `null` as an empty iterable of IDs. An explicit `(m/start-invalidation! nil)` still invalidates the single secondary ID `nil`.
 
 ### 1.2. Manual writes can publish invalidated values or overwrite fresh entries
 
@@ -24,35 +22,35 @@ Normalize the empty argument sequence before dispatch, and consider making the J
 - [`asMap`](java/memento/caffeine/CaffeineCache_.java#L374) and [`caffeine/to-data`](src/memento/caffeine.clj#L116) do not apply the invalidation and lockout checks used by `cached` and `ifCached`. A write invalidated by a segment clear can appear in inspection or exported data while its mapping still exists, and a locked-out entry can appear while `if-cached` reports a miss. Define whether inspection should include locked-out entries and handle invalidated entries consistently.
 - [`SpecialPromise.getNow()`](java/memento/caffeine/SpecialPromise.java#L154) can expose a `do-not-cache` result when an inspection call has obtained the promise just before it is removed and probes it just after it completes. Such a result should be absent to inspection callers.
 
-### 1.4. `memo`, `bind`, and `ns-scan` accept Vars with unsupported primitive hints
+### 1.4. `memo`, `bind`, and `ns-scan` accepted Vars with unsupported primitive hints — Addressed
 
-[`defmemo`](src/memento/core.clj#L89) rejects primitive hints, but [`mount/bind`](src/memento/mount.clj#L217) does not check them when wrapping a Var. Binding a function such as `(defn f ^long [^long x] x)` succeeds; a compiled caller then tries to cast the wrapper to `IFn$LL` and gets a `ClassCastException`. Reuse `prim-hinted?` to reject unsupported Var bindings up front.
+[`mount/bind`](src/memento/mount.clj#L220) now rejects unsupported primitive Vars with `IllegalArgumentException` before changing the Var's root. The guard checks both Var metadata and the function's primitive `IFn` interfaces, so overriding `:arglists` cannot bypass it. `memo` and `ns-scan` use the same guard.
 
 ## 2. Behavioral Edge Cases and API Footguns
 
-### 2.1. Mount-level `ttl` and `fade` do not affect an existing Caffeine cache
+### 2.1. Mount-level `ttl` and `fade` depend on the backend — Documented
 
-[`meta-confs`](src/memento/mount.clj#L174) allows `mc/ttl` and `mc/fade` alongside an existing cache in `mc/cache`, and [`defmemo_test.clj`](test/memento/defmemo_test.clj#L58) checks that they reach the segment. Caffeine never reads the segment configuration, so expiration is governed by the existing cache's settings. Clarify this in the configuration reference, or reject settings at bind time when the backend cannot honor them.
+The [configuration guide](doc/configuration.md#mount-level-mcttl-and-mcfade) now distinguishes Redis's mount-level expiry policy from Caffeine's cache-level defaults and per-entry overrides via `mcc/expiry`. Mount-level settings remain valid for backends such as Memento Redis that read them from the segment.
 
-### 2.2. Custom `ttl` takes precedence over `fade` at creation
+### 2.2. Custom `ttl` takes precedence over `fade` at creation — Documented
 
-[`create-expiry`](src/memento/caffeine.clj#L15) uses the shorter of the cache-level TTL and fade defaults on writes. But when a custom `Expiry.ttl` returns a value, the write uses that duration without checking custom or default fade. An unread value with a 10-second custom TTL and 2-second fade can live for 10 seconds, even though reading it can shorten its life. Define and document precedence when both policies are set, and test the unread case.
+The [variable expiry guide](doc/advanced.md#ttl-and-fade-precedence) and [`Expiry` Javadoc](java/memento/caffeine/Expiry.java) document the existing precedence on writes and reads. A custom TTL sets the initial deadline even when fade is shorter; a subsequent read can replace that deadline with a custom fade duration. [Ticker-based tests](test/memento/variable_expiry_test.clj) cover unread entries and reads that extend expiry past the initial TTL.
 
-### 2.3. Scoped cache replacement accepts invalid return values
+### 2.3. Scoped cache replacement accepted invalid return values — Addressed
 
-[`with-caches` and `update-tag-caches!`](src/memento/mount.clj#L255) trust the value returned by the replacement function. Passing `(constantly {mc/type mc/caffeine})` instead of a cache instance installs the map and leads to a `ClassCastException` on a later call. Validate the replacement where it is applied, as `bind` does.
+[`with-caches` and `update-tag-caches!`](src/memento/mount.clj#L261) now require replacement functions to return an `ICache` instance. Invalid results such as configuration maps or `nil` raise an `IllegalArgumentException` before installation. Root caches are still updated individually.
 
-### 2.4. Passing a Var to cache utilities silently does nothing
+### 2.4. Passing a Var to cache utilities silently did nothing — Addressed
 
-[`mount-point`](src/memento/mount.clj#L250) only recognizes `IMountPoint` instances. `memo` and `bind` accept `#'get-user`, but `memo-clear!`, `memo-add!`, `as-map`, `active-cache`, and `tags` do not resolve it. [`fire-event!`](src/memento/core.clj#L187) treats the Var as a tag. Either support Vars consistently or make it clear that these APIs take the memoized function value.
+[`mount-point`](src/memento/mount.clj#L255) now resolves a Var through its current binding, including thread-local bindings. This makes Vars work with `memo-clear!`, `memo-add!`, `as-map`, `active-cache`, `tags`, `if-cached`, and `fire-event!`. `memoized?` and `memo-unwrap` use the same resolution.
 
-### 2.5. `key-fn*` can pass an unnormalized empty list to a zero-argument key function
+### 2.5. `key-fn*` could pass an unnormalized empty list to a zero-argument key function — Addressed
 
-The [`key-fn*` wrapper](src/memento/mount.clj#L97) only calls `seq` on inputs that do not implement `ISeq`. An explicit `()` passed through the Java cache interface already implements `ISeq`, but `RestFn.applyTo` and `AFn.applyToHelper` expect `nil` for zero arguments and can treat that empty list as one argument. Calling `(seq args)` unconditionally handles the empty list as well as ordinary argument sequences.
+The [`key-fn*` wrapper](src/memento/mount.clj#L97) now calls `seq` unconditionally. An explicit `()` from a Java cache caller becomes `nil`, the zero-argument representation expected by both `RestFn.applyTo` and `AFn.applyToHelper`.
 
-### 2.6. Cache-level `ret-fn` can receive an internal entry from an upstream tier
+### 2.6. Cache-level `ret-fn` could receive an internal entry from an upstream tier — Addressed
 
-[`CaffeineCache_`](java/memento/caffeine/CaffeineCache_.java#L113) returns plain values for unindexed hits and `EntryMeta` wrappers for indexed hits so tiers can preserve secondary IDs. A local cache-level `ret-fn` in a tiered or consulting cache receives that internal wrapper instead of the wrapped value when the upstream result carries IDs. A transformer that reads fields such as `(:status response)` can therefore behave differently for tagged results. Clarify the transformer contract and preserve the metadata when passing the underlying value to a transformer.
+[`CaffeineCache_`](java/memento/caffeine/CaffeineCache_.java#L117) now passes the underlying value to cache-level `ret-fn`, including for upstream hits in tiered and consulting caches. It combines secondary IDs from the original and transformed results and preserves `do-not-cache` if either result specifies it. The [configuration reference](doc/configuration.md#mcret-fn) documents this contract.
 
 ## 3. Performance and Debuggability — Addressed
 

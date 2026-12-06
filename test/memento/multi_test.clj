@@ -182,6 +182,31 @@
              {:returned (tiered-fn 7)
               :seen @seen})))))
 
+(deftest multi-cache-return-transform-test
+  (doseq [[label strategy] [["tiered" m/tiered] ["consulting" m/consulting]]]
+    (testing label
+      (let [local (m/create (assoc inf-cache mc/ret-fn
+                                   (fn [[id] response]
+                                     (m/with-sec-id (:status response) [::local id]))))
+            up (m/create inf-cache)
+            mount-conf {mc/id ::transform}
+            upstream-fn (m/bind (fn [id] (m/with-sec-id {:status 200} [::upstream id])) mount-conf up)
+            f (m/memo (fn [_] (throw (AssertionError. "expected an upstream hit")))
+                      mount-conf (strategy local up))]
+        (upstream-fn 1)
+        (is (= 200 (f 1)))
+        (m/memo-clear-sec-id! [::local 1])
+        (is (= [{} {[1] {:status 200}}] [(as-map local) (as-map up)]))
+        (is (= 200 (f 1)))
+        (m/memo-clear-sec-id! [::upstream 1])
+        (is (= [{} {}] [(as-map local) (as-map up)])))))
+  (testing "a transformed upstream do-not-cache result stays uncached"
+    (let [calls (atom 0)
+          local (m/create (assoc inf-cache mc/ret-fn (fn [_ response] (:status response))))
+          up (m/create inf-cache)
+          f (m/memo #(m/do-not-cache {:status (swap! calls inc)}) (m/tiered local up))]
+      (is (= [1 2 {} {}] [(f) (f) (as-map local) (as-map up)])))))
+
 (deftest multi-cache-arity-test
   (let [tiered-f (m/memo (fn [& xs] (vec xs)) (m/tiered inf-cache inf-cache))
         consulting-f (m/memo (fn [& xs] (vec xs)) (m/consulting inf-cache inf-cache))]

@@ -72,7 +72,7 @@ public final class InvalidationTimeline {
         return tail;
     }
 
-    /** Publish the start of an invalidation and return the state required to end it. */
+    /** Publish the start of an invalidation. Null or empty IDs produce a handle without a lockout. */
     public Invalidation startInvalidation(Iterable<?> ids) {
         Set<?> result = toImmutableSet(ids);
         if (!result.isEmpty()) {
@@ -201,6 +201,9 @@ public final class InvalidationTimeline {
     }
 
     private static Set<?> toImmutableSet(Iterable<?> ids) {
+        if (ids == null) {
+            return PersistentHashSet.EMPTY;
+        }
         Iterator<?> it = ids.iterator();
         if (!it.hasNext()) {
             return PersistentHashSet.EMPTY;

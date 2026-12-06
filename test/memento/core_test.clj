@@ -166,6 +166,32 @@
            {:calls [(test-var-fn 1) (test-var-fn 1) (test-var-fn 1)]
             :invocations @test-atom}))))
 
+(def ^:private ^:dynamic *cache-utils-fn* identity)
+
+(deftest cache-utilities-accept-vars-test
+  (let [var-ref #'*cache-utils-fn*
+        cache (create inf)
+        cached (bind identity {mc/tags [::var-utils]
+                               mc/evt-fn (evt-cache-add :seed identity)} cache)]
+    (binding [*cache-utils-fn* cached]
+      (let [added (memo-add! var-ref {[1] :added})
+            _ (fire-event! var-ref [:seed {[2] :seeded}])
+            entries (as-map var-ref)
+            hit (if-cached [v (var-ref 2)] v ::miss)
+            cleared-key (memo-clear! var-ref 1)
+            remaining (as-map var-ref)
+            cleared-all (memo-clear! var-ref)]
+        (is (= {:cache cache :tags [::var-utils] :memoized? true :original identity
+                :returned [var-ref var-ref var-ref]
+                :entries {[1] :added [2] :seeded} :hit :seeded
+                :remaining {[2] :seeded} :cleared {}}
+               {:cache (active-cache var-ref) :tags (tags var-ref)
+                :memoized? (memoized? var-ref) :original (memo-unwrap var-ref)
+                :returned [added cleared-key cleared-all]
+                :entries entries :hit hit :remaining remaining :cleared (as-map var-ref)}))))
+    (is (= [false nil var-ref]
+           [(memoized? var-ref) (active-cache var-ref) (memo-unwrap var-ref)]))))
+
 (deftest seed-test
   (testing "that seeding a function works"
     (let [cached (memo + (assoc inf mc/seed {[3 5] 100 [4 5] 2000}))]
@@ -192,6 +218,12 @@
               (cached 1 2 3)
               (cached 1 3 3 2 2 2)
               (cached 2 1)])))))
+
+(deftest empty-args-key-fn*-test
+  (are [key-fn] (let [^IMountPoint cached (memo (fn [] :zero) (assoc inf mc/key-fn* key-fn))]
+                  (= [:zero :zero] [(cached) (.ifCached cached '())]))
+    (fn [] :fixed)
+    (fn [& xs] (vec xs))))
 
 (deftest ret-fn-non-cached
   (testing "that ret-fn is run"
@@ -285,6 +317,21 @@
       (is (= [20 40] [(f 10) @access-nums]))
       (update-tag-caches! :person (constantly (create inf)))
       (is (= [50 50] [(f 10) @access-nums])))))
+
+(deftest invalid-cache-replacement-test
+  (let [tag ::invalid-replacement
+        f (memo identity tag inf)
+        root (active-cache f)
+        invalid-update (constantly inf)
+        scoped (create inf)]
+    (are [operation] (thrown-with-msg? IllegalArgumentException #"must return a memento.base.ICache" operation)
+      (with-caches tag invalid-update (f :should-not-run))
+      (update-tag-caches! tag invalid-update))
+    (is (identical? root (active-cache f)))
+    (with-caches tag (constantly scoped)
+      (is (thrown-with-msg? IllegalArgumentException #"must return a memento.base.ICache"
+                            (update-tag-caches! tag (constantly nil))))
+      (is (identical? scoped (active-cache f))))))
 
 (deftest fire-event-test
   (testing "event is fired on referenced cache and evt-cache-add handles both arities"

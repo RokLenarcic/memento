@@ -26,7 +26,33 @@
            {:vars (set (ns-scan/attach-caches))
             :memoized [(m/memoized? x) (m/memoized? y) (m/memoized? z)]
             :z-shared (identical? shared-cache (m/active-cache z))})))
-  (testing "attaches a new cache on rescan"
-    (let [temp x
-          _ (ns-scan/attach-caches)]
-      (is (not= x temp)))))
+   (testing "attaches a new cache on rescan"
+     (let [temp x
+           _ (ns-scan/attach-caches)]
+       (is (not= x temp)))))
+
+(defn- primitive-arg [^long x] x)
+(defn- primitive-return ^double [x] (double x))
+(defn- ^long primitive-var-tag [x] x)
+(defn- primitive-hidden {:arglists '([x])} [^long x] x)
+
+(deftest rejects-primitive-var-bindings-test
+  (let [cache (m/create {mc/type mc/caffeine})]
+    (doseq [v [#'primitive-arg #'primitive-return #'primitive-var-tag #'primitive-hidden]]
+      (testing (str v)
+        (let [original @v]
+          (are [operation] (thrown-with-msg? IllegalArgumentException #"primitive type hints" operation)
+            (m/bind v {} cache)
+            (m/memo v {mc/type mc/caffeine}))
+          (is (identical? original @v))))))
+  (testing "namespace scanning rejects a configured primitive Var"
+    (let [ns-sym (gensym "memento.ns-scan-primitive")
+          original primitive-hidden]
+      (try
+        (let [v (intern (create-ns ns-sym) 'configured original)]
+          (alter-meta! v assoc mc/type mc/caffeine)
+          (with-redefs [ns-scan/vars (constantly [v])]
+            (is (thrown-with-msg? IllegalArgumentException #"configured: primitive type hints"
+                                  (ns-scan/attach-caches))))
+          (is (identical? original @v)))
+        (finally (remove-ns ns-sym))))))

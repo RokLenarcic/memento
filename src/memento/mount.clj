@@ -4,7 +4,7 @@
   {:author "Rok Lenarčič"}
   (:require [memento.base :as base]
             [memento.config :as config])
-  (:import (clojure.lang AFn ISeq MultiFn RestFn)
+  (:import (clojure.lang AFn IFn MultiFn RestFn)
            (memento.base EntryMeta ICache Segment)
            (memento.mount Cached CachedFn CachedMultiFn IMountPoint WrappedFn)))
 
@@ -97,8 +97,8 @@
   (let [key-fn (or (config/key-fn mount-conf)
                    (when-let [base (config/key-fn* mount-conf)]
                      (if (instance? RestFn base)
-                       (fn [args] (.applyTo ^RestFn base (if (instance? ISeq args) args (seq args))))
-                       (fn [args] (AFn/applyToHelper base (if (instance? ISeq args) args (seq args))))))
+                       (fn [args] (.applyTo ^RestFn base (seq args)))
+                       (fn [args] (AFn/applyToHelper base (seq args)))))
                    identity)
         evt-fn (or (config/evt-fn mount-conf) (fn [_ _] nil))
         f* (wrap-fn f (config/ret-fn mount-conf) (config/ret-ex-fn mount-conf))
@@ -207,10 +207,13 @@
   ([var-meta]
    (prim-hinted? var-meta nil))
   ([var-meta init-form]
-   (let [arglists (:arglists var-meta)
+   (let [tag (:tag var-meta)
+         arglists (:arglists var-meta)
          arglists (if (and (seq? arglists) (= 'quote (first arglists))) (second arglists) arglists)]
      (boolean
-       (or (contains? prim-tags (:tag var-meta))
+       (or (contains? prim-tags tag)
+           (identical? tag long)
+           (identical? tag double)
            (some params-prim-hinted? arglists)
            (some params-prim-hinted? (init-fn-arglists init-form)))))))
 
@@ -218,7 +221,15 @@
   "Bind a cache to a fn or var. Internal function."
   [fn-or-var mount-conf cache]
   (if (var? fn-or-var)
-    (alter-var-root fn-or-var bind (var-mount-conf fn-or-var mount-conf) cache)
+    (alter-var-root fn-or-var
+                    (fn [f]
+                      ;; The primitive IFn interfaces also expose hints hidden by overridden :arglists.
+                      (when (or (prim-hinted? (meta fn-or-var))
+                                (some #(identical? IFn (.getDeclaringClass ^Class %)) (supers (class f))))
+                        (throw (IllegalArgumentException.
+                                 (str "Cannot memoize " fn-or-var
+                                      ": primitive type hints are not supported on memoized functions"))))
+                      (bind f (var-mount-conf fn-or-var mount-conf) cache)))
     (let [mount-conf (reify-mount-conf mount-conf)
           constructor (if (instance? MultiFn fn-or-var)
                         #(CachedMultiFn. (str (config/id mount-conf)) %1 %2 %3 %4)
@@ -247,10 +258,22 @@
   (let [[mount-conf cache-conf] (meta-confs conf)]
     (bind f (var-mount-conf v mount-conf) (base/base-create-cache cache-conf))))
 
-(defn mount-point
-  "Return obj if it implements IMountPoint, or nil otherwise."
+(defn var-value
+  "Dereference a Var using its current binding; pass other values through."
   [obj]
-  (when (instance? IMountPoint obj) obj))
+  (if (var? obj) @obj obj))
+
+(defn mount-point
+  "Return obj or its current Var binding if it implements IMountPoint; otherwise nil."
+  [obj]
+  (let [value (var-value obj)]
+    (when (instance? IMountPoint value) value)))
+
+(defn- apply-cache-update [cache cache-fn]
+  (let [replacement (cache-fn cache)]
+    (when-not (instance? ICache replacement)
+      (throw (IllegalArgumentException. "Cache update function must return a memento.base.ICache instance")))
+    replacement))
 
 (defn update-scoped-caches
   "Returns updated thread-local override map for all mount points tagged with tag."
@@ -259,7 +282,7 @@
             (let [cur (if (and overrides (contains? overrides mp))
                         (get overrides mp)
                         @(.-root-cache-atom mp))]
-              (assoc m mp (cache-fn cur))))
+              (assoc m mp (apply-cache-update cur cache-fn))))
           (or overrides {})
           (get @tags tag [])))
 
@@ -270,4 +293,4 @@
   [tag cache-fn]
   (if (.getThreadBinding #'*caches*)
     (var-set #'*caches* (update-scoped-caches *caches* tag cache-fn))
-    (run! #(swap! (.-root-cache-atom ^TaggedMountPoint %) cache-fn) (get @tags tag []))))
+    (run! #(swap! (.-root-cache-atom ^TaggedMountPoint %) apply-cache-update cache-fn) (get @tags tag []))))

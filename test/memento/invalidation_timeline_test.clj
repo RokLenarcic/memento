@@ -1,5 +1,5 @@
 (ns memento.invalidation-timeline-test
-  (:require [clojure.test :refer [deftest is testing]])
+  (:require [clojure.test :refer [are deftest is testing]])
   (:import (java.util HashSet List Set)
            (java.util.concurrent TimeUnit)
            (memento.base InvalidationTimeline)))
@@ -31,12 +31,14 @@
       (is (.hasActiveInvalidation timeline (java-set :a)))
       (.endInvalidation timeline second-invalidation)
       (is (not (.hasActiveInvalidation timeline (java-set :a))))))
-  (testing "ignores empty invalidations"
-       (let [timeline (InvalidationTimeline.)
-           operation (.startOperation timeline)
-           invalidation (.startInvalidation timeline (List/of))]
-       (.endInvalidation timeline invalidation)
-       (is (not (.invalidated timeline operation (java-set :a))))))
+   (testing "ignores empty invalidations"
+     (are [ids] (let [timeline (InvalidationTimeline.)
+                      operation (.startOperation timeline)
+                      invalidation (.startInvalidation timeline ids)]
+                  (.endInvalidation timeline invalidation)
+                  (= [#{} true] [(.ids invalidation) (identical? operation (.startOperation timeline))]))
+       nil
+       (List/of)))
   (testing "matches identifiers using Clojure equivalency regardless of set sizes"
     (let [timeline (InvalidationTimeline.)
           op1 (.startOperation timeline)

@@ -35,9 +35,10 @@
   contains :memento.core/type, :memento.core/cache, or :memento.core/tags.
   Returns coll of affected vars.
 
-  Memento config keys at the root of var metadata are split into mount and cache
-  configuration, and an optional :memento.core/cache key may supply an ICache
-  instance or a cache-only configuration map.
+   Memento config keys at the root of var metadata are split into mount and cache
+   configuration, and an optional :memento.core/cache key may supply an ICache
+   instance or a cache-only configuration map. A configured Var with primitive
+   type hints (long, double) is rejected with IllegalArgumentException.
 
   Note that ONLY the loaded namespaces are considered.
 

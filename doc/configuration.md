@@ -109,6 +109,14 @@ Use `mc/lite` for Caffeine caching without secondary-index support. It ignores s
 
 These settings control how a function connects to its cache.
 
+### Mount-level `mc/ttl` and `mc/fade`
+
+Whether these settings affect expiry depends on the backend. [Memento Redis](https://github.com/RokLenarcic/memento-redis#function-bind-expiry) supports a separate expiry policy for each function sharing a cache.
+
+The built-in `mc/caffeine` and `mc/lite` backends take expiry defaults from the **cache configuration**, even when [variable expiry](advanced.md#variable-expiry) is enabled. When `memo` or `defmemo` creates a cache from a combined configuration, it copies `mc/ttl` and `mc/fade` into the cache configuration.
+
+When binding to an existing Caffeine cache, for example with `bind` or an `ICache` instance in `mc/cache`, those options on the mount do not change the shared cache's expiry policy. Set the defaults when creating the shared cache and use `mcc/expiry` for per-entry overrides.
+
 ### `mc/tags`
 
 Tags for grouping functions. Used for scoped caching and bulk invalidation.
@@ -192,6 +200,8 @@ Like `key-fn`, but receives arguments as separate parameters (like the original 
 ### `mc/ret-fn`
 
 Transform the return value before caching. Receives `[args value]`.
+
+On Caffeine-backed caches, a cache-level `mc/ret-fn` receives the underlying value even when the result already carries secondary IDs or `do-not-cache`, including results from an upstream cache. Secondary IDs from the original and transformed results are combined. If either result is marked `do-not-cache`, the transformed value is not stored.
 
 Common uses:
 - Prevent caching certain values with `m/do-not-cache`

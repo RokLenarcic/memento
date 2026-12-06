@@ -68,7 +68,10 @@
    (fn [fn-args ret-value] transformed-value).
 
   It can provide some generic transformation facility, but more importantly, it can wrap specific return
-   values in a 'do-not-cache' object, that prevents caching or wrap with secondary IDs."
+   values in a 'do-not-cache' object, that prevents caching or wrap with secondary IDs.
+
+   A cache-level ret-fn on a Caffeine-backed cache receives the unwrapped value.
+   Existing secondary IDs and do-not-cache annotations carry over to the transformed value."
   :memento.core/ret-fn)
 
 (def evt-fn
@@ -113,7 +116,8 @@
   :memento.core/size<)
 
 (def ttl
-  "Cache and Function bind setting, a duration.
+  "Cache setting. Also a mount setting for backends that support mount-level expiry, such as Memento Redis.
+   Caffeine uses the cache configuration, even with variable expiry enabled.
 
   Specifies that each entry should be automatically removed from the cache once a duration
   has elapsed after the entry's creation, or the most recent replacement of its value via a put.
@@ -123,7 +127,8 @@
   :memento.core/ttl)
 
 (def fade
-  "Cache and Function bind setting, a duration.
+  "Cache setting. Also a mount setting for backends that support mount-level expiry, such as Memento Redis.
+   Caffeine uses the cache configuration, even with variable expiry enabled.
 
   Specifies that each entry should be automatically removed from the cache once a fixed duration
   has elapsed after the entry's creation, the most recent replacement of its value, or its last access.

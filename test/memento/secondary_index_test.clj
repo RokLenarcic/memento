@@ -311,10 +311,16 @@
                   (fn [_ actual-ids state invalidate?]
                     (swap! events conj [:finalize first-type actual-ids state invalidate?])
                     (throw (ex-info "first backend failed" {}))))
-      (.addMethod ^clojure.lang.MultiFn b/finalize-invalidation! second-type
-                  (fn [_ actual-ids state invalidate?]
-                    (swap! events conj [:finalize second-type actual-ids state invalidate?])))
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"first backend failed"
+       (.addMethod ^clojure.lang.MultiFn b/finalize-invalidation! second-type
+                   (fn [_ actual-ids state invalidate?]
+                     (swap! events conj [:finalize second-type actual-ids state invalidate?])))
+       (testing "no IDs skips backend dispatch and preserves single-use completion"
+         (let [finish! (m/start-invalidation!)
+               empty-ids []]
+           (is (= [nil :ok []]
+                  [(finish! true) (m/with-invalidation empty-ids :ok) @events]))
+           (is (thrown-with-msg? IllegalStateException #"already completed" (finish! false)))))
+       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"first backend failed"
                             ((apply m/start-invalidation! ids) true)))
       (is (= {:phases [:start :start :finalize :finalize]
               :all-ids-match true
