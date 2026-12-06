@@ -9,23 +9,29 @@ Measurements below were rerun with Criterium 0.4.6, Caffeine 3.2.4, `clojure.cor
 |---|---:|---:|---:|---:|
 | `clojure.core/memoize` | 8.0 ns | 347 ms (347 ns) | — | 116.5 MiB |
 | `clojure.core.memoize` | 83.5 ns | 541 ms (541 ns) | 878 ms (878 ns) | 208.0 MiB |
-| Memento (`::m/caffeine`) | 32.5 ns | 276 ms (276 ns) | 166 ms (166 ns) | 168.2 MiB |
-| Memento Lite (`::m/lite`) | 29.9 ns | 287 ms (287 ns) | 166 ms (166 ns) | 168.2 MiB |
+| Memento (`mc/caffeine`) | 32.5 ns | 276 ms (276 ns) | 166 ms (166 ns) | 168.2 MiB |
+| Memento Lite (`mc/lite`) | 29.9 ns | 287 ms (287 ns) | 166 ms (166 ns) | 168.2 MiB |
 | Memento Variable Expiry | 68.0 ns | 440 ms (440 ns) | 231 ms (231 ns) | 206.4 MiB* |
 
 \* Measured on the underlying Caffeine `BoundedLocalCache` map (`data`).
 
 ```clojure
-; memoize is not thread-safe and doesn't have any features
+(require '[criterium.core :as cc]
+         '[clojure.core.memoize :as ccm]
+         '[memento.core :as m]
+         '[memento.config :as mc]
+         '[memento.caffeine.config :as mcc])
+
+; clojure.core/memoize does not coordinate concurrent loads
 (def f-memoize (memoize identity))
 ; clojure.core.memoize
 (def f-core-memo (ccm/memo identity))
 ; memento
-(def f-memento (m/memo identity {::m/type ::m/caffeine}))
+(def f-memento (m/memo identity {mc/type mc/caffeine}))
 ; memento caffeine variable expiry
-(def f-memento-var (m/memo identity {::m/type ::m/caffeine mcc/expiry mcc/meta-expiry}))
+(def f-memento-var (m/memo identity {mc/type mc/caffeine mcc/expiry mcc/meta-expiry}))
 ; memento lite caffeine (without secondary-index bookkeeping)
-(def f-lite-memento (m/memo identity {::m/type ::m/lite}))
+(def f-lite-memento (m/memo identity {mc/type mc/lite}))
 ```
 
 ## Memoize
@@ -128,7 +134,7 @@ Found 2 outliers in 60 samples (3,3333 %)
 #### 1M misses (276 ns per miss)
 
 ```text
-(cc/bench (let [f-memento (m/memo identity {::m/type ::m/caffeine})]
+(cc/bench (let [f-memento (m/memo identity {mc/type mc/caffeine})]
             (reduce #(f-memento %2) (range 1000000))))
 Evaluation count : 240 in 60 samples of 4 calls.
              Execution time mean : 275,825551 ms
@@ -141,7 +147,7 @@ Evaluation count : 240 in 60 samples of 4 calls.
 #### 1M misses for size 100 LRU cache (166 ns per miss)
 
 ```text
-(cc/bench (let [f-memento (m/memo identity {::m/size< 100 ::m/type ::m/caffeine})]
+(cc/bench (let [f-memento (m/memo identity {mc/size< 100 mc/type mc/caffeine})]
             (reduce #(f-memento %2) (range 1000000))))
 Evaluation count : 360 in 60 samples of 6 calls.
              Execution time mean : 166,111984 ms
@@ -180,7 +186,7 @@ Found 3 outliers in 60 samples (5,0000 %)
 #### 1M misses (287 ns per miss)
 
 ```text
-(cc/bench (let [f-lite-memento (m/memo identity {::m/type ::m/lite})]
+(cc/bench (let [f-lite-memento (m/memo identity {mc/type mc/lite})]
             (reduce #(f-lite-memento %2) (range 1000000))))
 Evaluation count : 240 in 60 samples of 4 calls.
              Execution time mean : 287,193747 ms
@@ -197,7 +203,7 @@ Found 1 outliers in 60 samples (1,6667 %)
 #### 1M misses for size 100 LRU cache (166 ns per miss)
 
 ```text
-(cc/bench (let [f-lite-memento (m/memo identity {::m/size< 100 ::m/type ::m/lite})]
+(cc/bench (let [f-lite-memento (m/memo identity {mc/size< 100 mc/type mc/lite})]
             (reduce #(f-lite-memento %2) (range 1000000))))
 Evaluation count : 360 in 60 samples of 6 calls.
              Execution time mean : 165,742142 ms
@@ -232,7 +238,7 @@ Found 3 outliers in 60 samples (5,0000 %)
 #### 1M misses (440 ns per miss)
 
 ```text
-(cc/bench (let [f-memento-var (m/memo identity {::m/type ::m/caffeine mcc/expiry mcc/meta-expiry})]
+(cc/bench (let [f-memento-var (m/memo identity {mc/type mc/caffeine mcc/expiry mcc/meta-expiry})]
             (reduce #(f-memento-var %2) (range 1000000))))
 Evaluation count : 180 in 60 samples of 3 calls.
              Execution time mean : 439,946460 ms
@@ -249,7 +255,7 @@ Found 2 outliers in 60 samples (3,3333 %)
 #### 1M misses for size 100 LRU cache (231 ns per miss)
 
 ```text
-(cc/bench (let [f-memento-var (m/memo identity {::m/size< 100 ::m/type ::m/caffeine mcc/expiry mcc/meta-expiry})]
+(cc/bench (let [f-memento-var (m/memo identity {mc/size< 100 mc/type mc/caffeine mcc/expiry mcc/meta-expiry})]
             (reduce #(f-memento-var %2) (range 1000000))))
 Evaluation count : 300 in 60 samples of 5 calls.
              Execution time mean : 231,420629 ms

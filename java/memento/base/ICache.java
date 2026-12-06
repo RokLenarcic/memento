@@ -4,59 +4,52 @@ import clojure.lang.IPersistentMap;
 import clojure.lang.ISeq;
 
 /**
- * Protocol for Cache. It houses entries for multiple functions.
+ * Cache backend that stores entries for multiple functions.
  * <p>
- * Most functions receive a Segment object that should be used to partition for different functions
- * and using other :
- * - id: use for separating caches, it is either name specified by user's config, or var name or function object
- * - key-fn: key-fn from mount point, use this to generate cache key
- * - f: use this function to load values
+ * Use the {@link Segment#getId() segment ID} to partition entries, the
+ * {@link Segment#getKeyFn() key function} to transform arguments, and the
+ * {@link Segment#getF() function} to load values.
  */
 public interface ICache {
     /**
-     * Return the conf for this cache.
-     *
-     * @return
+     * @return the configuration map for this cache
      */
     IPersistentMap conf();
 
     /**
-     * Return the cache value.
-     * <p>
-     * - segment is Segment record provided by the mount point, it contains information that allows Cache
-     * to separate caches for different functions
+     * Return the cached value, loading it on a miss.
      * <p>
      * Implementations may return a value wrapped in {@link EntryMeta} (preserving {@code do-not-cache}
      * and secondary IDs for multi-cache composition); unwrapping is performed by the mount point.
      *
-     * @param segment
-     * @param args
-     * @return
+     * @param segment the function binding provided by the mount point
+     * @param args the function arguments, or {@code null} for a zero-argument call
+     * @return the loaded or previously cached value
      */
     Object cached(Segment segment, ISeq args);
 
     /**
-     * Return cached value if present (and available immediately) in cache or memento.base/absent otherwise.
+     * Look up a value without waiting for an in-flight load or starting a new one.
      * <p>
      * Implementations may return a value wrapped in {@link EntryMeta} (preserving secondary IDs for
      * multi-cache composition); unwrapping is performed by the mount point.
      *
-     * @param segment
-     * @param args
-     * @return
+     * @param segment the function binding provided by the mount point
+     * @param args the function arguments, or {@code null} for a zero-argument call
+     * @return the immediately available cached value, or {@link EntryMeta#absent}
      */
     Object ifCached(Segment segment, ISeq args);
 
     /**
-     * Invalidate all the entries linked to a mount, return Cache.
+     * Invalidate all entries for the segment.
      *
-     * @param segment
-     * @return
+     * @param segment the function binding whose entries should be cleared
+     * @return this cache
      */
     ICache invalidate(Segment segment);
 
     /**
-     * Invalidate the entry linked to a mount's single arg list, return Cache.
+     * Invalidate the entry for one argument list in the segment.
      * <p>
      * <b>Concurrency contract:</b> implementations must guarantee that joiners awoken by
      * any signal sent to an in-flight load for this key either (a) observe the entry as
@@ -74,40 +67,38 @@ public interface ICache {
      * interrupt flag with {@link Thread#interrupted()} when discarding an invalidated
      * load; this can swallow an unrelated interrupt that arrives in the same window.
      *
-     * @param segment
-     * @param args
-     * @return
+     * @param segment the function binding that owns the entry
+     * @param args the function arguments, or {@code null} for a zero-argument call
+     * @return this cache
      */
     ICache invalidate(Segment segment, ISeq args);
 
     /**
-     * Invalidate all entries, returns Cache
+     * Invalidate all entries in this cache.
      *
-     * @return
+     * @return this cache
      */
     ICache invalidateAll();
 
     /**
-     * Add entries as for a function
+     * Add entries for the segment.
      *
-     * @param segment
-     * @param argsToVals
-     * @return
+     * @param segment the function binding that will own the entries
+     * @param argsToVals a map from function argument lists to values to store
+     * @return this cache
      */
     ICache addEntries(Segment segment, IPersistentMap argsToVals);
 
     /**
-     * Return all entries in the cache with keys shaped like as per cache implementation.
-     *
-     * @return
+     * @return a map of cache entries with backend-specific keys
      */
     IPersistentMap asMap();
 
     /**
-     * Return all entries in the cache for a mount with keys shaped like as per cache implementation.
+     * Return entries for the segment.
      *
-     * @param segment
-     * @return
+     * @param segment the function binding whose entries should be returned
+     * @return a map of the segment's entries with backend-specific keys
      */
     IPersistentMap asMap(Segment segment);
 }

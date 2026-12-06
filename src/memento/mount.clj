@@ -248,7 +248,7 @@
     (bind f (var-mount-conf v mount-conf) (base/base-create-cache cache-conf))))
 
 (defn mount-point
-  "Return active mount point from the object's meta."
+  "Return obj if it implements IMountPoint, or nil otherwise."
   [obj]
   (when (instance? IMountPoint obj) obj))
 

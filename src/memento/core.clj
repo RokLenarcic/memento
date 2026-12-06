@@ -42,16 +42,12 @@
   "Bind the cache to a function or a var. If a var is specified, then var root
    binding is modified.
 
-   The mount-conf is a configuration options for mount point.
-
-   It can be a map with options, a vector of tags, or one tag.
-
-   Supported options are:
-   - memento.core/key-fn
-   - memento.core/key-fn*
-   - memento.core/ret-fn
-   - memento.core/tags
-   - memento.core/seed"
+   The mount-conf can be a map of options, a vector of tags, or a single tag.
+   Built-in mount options (see memento.config) are :memento.core/bind-mode,
+   :memento.core/id, :memento.core/key-fn, :memento.core/key-fn*,
+   :memento.core/ret-fn, :memento.core/ret-ex-fn, :memento.core/tags,
+   :memento.core/evt-fn, and :memento.core/seed. Backends may also use
+   mount settings such as :memento.core/ttl and :memento.core/fade."
   [fn-or-var mount-conf cache]
   (when-not (instance? ICache cache)
     (throw (IllegalArgumentException. "Argument should implement memento.base.ICache")))

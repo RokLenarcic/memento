@@ -1,6 +1,7 @@
 (ns build
   (:refer-clojure :exclude [test])
-  (:require [clojure.tools.build.api :as b] ; for b/git-count-revs
+  (:require [clojure.java.io :as io]
+            [clojure.tools.build.api :as b]
             [org.corfield.build :as bb]))
 
 (def lib 'org.clojars.roklenarcic/memento)
@@ -20,7 +21,11 @@
       b/javac)
   opts)
 
-(defn test "Run the tests." [opts]
+(defn test "Recompile Java sources from scratch and run the tests."
+  [{:keys [class-dir target] :as opts}]
+  (doseq [^java.io.File file (file-seq (io/file (bb/default-class-dir class-dir target) "memento"))
+          :when (and (.isFile file) (.endsWith (.getName file) ".class"))]
+    (io/delete-file file))
   (compile-java opts)
   (bb/run-tests opts))
 

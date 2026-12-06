@@ -76,7 +76,8 @@
     ticker (.ticker (reify Ticker (read [_] (long (ticker)))))))
 
 (defn assoc-imm-val!
-  "If cached value is a completable future with immediately available value, assoc it to transient."
+  "Apply xf to an immediately available cache value and assoc it into the transient map.
+   Probe a SpecialPromise without waiting and skip absent values."
   [transient-m k v xf]
   (let [cv (if (instance? SpecialPromise v)
              (.getNow ^SpecialPromise v)

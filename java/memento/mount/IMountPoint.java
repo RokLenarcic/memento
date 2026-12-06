@@ -2,6 +2,7 @@ package memento.mount;
 
 import clojure.lang.IPersistentMap;
 import clojure.lang.ISeq;
+import memento.base.EntryMeta;
 import memento.base.ICache;
 import memento.base.Segment;
 
@@ -15,7 +16,7 @@ public interface IMountPoint {
      * Returns the cache as a map. This does not imply a snapshot,
      * as implementation might provide a weakly consistent view of the cache.
      *
-     * @return
+     * @return a map of cache entries for this mount point
      */
     IPersistentMap asMap();
 
@@ -23,68 +24,62 @@ public interface IMountPoint {
      * Return cached value, possibly invoking the function with the args to
      * obtain the value. This should be a thread-safe atomic operation.
      *
-     * @param args
-     * @return
+     * @param args the function arguments, or {@code null} for a zero-argument call
+     * @return the loaded or previously cached value
      */
     Object cached(ISeq args);
 
     /**
-     * Return cached value if present in cache or memento.base/absent otherwise.
+     * Look up a cached value without loading it.
      *
-     * @param args
-     * @return
+     * @param args the function arguments, or {@code null} for a zero-argument call
+     * @return the immediately available cached value, or {@link EntryMeta#absent}
      */
     Object ifCached(ISeq args);
 
     /**
-     * Coll of tags for this mount point
-     *
-     * @return
+     * @return the collection of tags for this mount point
      */
     Object getTags();
 
     /**
-     * Handles event using internal event handling mechanism, usually a function
+     * Deliver an event to this mount point's event handler.
      *
-     * @param event
-     * @return
+     * @param event the event payload
+     * @return the result of the event handler, or {@code null} if no handler is configured
      */
     Object handleEvent(Object event);
 
     /**
-     * Invalidate entry for args, returns Cache
+     * Invalidate the cached entry for one argument list.
      *
-     * @param args
-     * @return
+     * @param args the function arguments, or {@code null} for a zero-argument call
+     * @return the cache used for the invalidation
      */
     ICache invalidate(ISeq args);
 
     /**
-     * Invalidate all entries, returns Cache
+     * Invalidate all entries for this mount point in its active cache.
      *
-     * @return
+     * @return the cache used for the invalidation
      */
     ICache invalidateAll();
 
     /**
-     * Returns currently mounted Cache.
-     *
-     * @return
+     * @return the active cache, including any scoped override
      */
     ICache mountedCache();
 
     /**
-     * Return segment
-     *
-     * @return
+     * @return the segment that describes this function binding
      */
     Segment segment();
 
     /**
-     * Add entries to cache, returns Cache.
+     * Add entries for this mount point in its active cache.
      *
-     * @param argsToVals
-     * @return
+     * @param argsToVals a map from function argument lists to values to store
+     * @return the cache used for the insertion
      */
     ICache addEntries(IPersistentMap argsToVals);
 

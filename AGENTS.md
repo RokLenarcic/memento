@@ -6,36 +6,38 @@ This document provides an analysis of the Memento caching library for AI assista
 
 **Memento** is a Clojure function memoization library with advanced features beyond basic caching. It provides:
 - Request/scoped caching (temporarily replace caches within a scope)
-- Tagged eviction via secondary index (invalidate entries by tag + ID pairs)
+- Secondary-index invalidation across caches using arbitrary hashable IDs
 - Selective caching (prevent caching of specific return values)
 - Tiered/multi-cache support (combine local + upstream caches)
 - Shared size-based eviction across multiple functions
 - Cache events system
 - Variable per-entry expiry
 
-**Minimum Java**: 11+  
-**Primary dependency**: Caffeine 3.2.4
+- **Minimum Java**: 11+
+- **Clojure dependency**: 1.10.3
+- **Caffeine dependency**: 3.2.4
 
 ## Directory Structure
 
 ```
 memento/
 ├── src/memento/           # Clojure source files
-│   ├── core.clj           # Main public API (307 lines)
-│   ├── base.clj           # Core abstractions and protocols (60 lines)
-│   ├── config.clj         # Configuration constants (178 lines)
-│   ├── mount.clj          # MountPoint implementations (151 lines)
-│   ├── caffeine.clj       # Caffeine cache implementation (145 lines)
+│   ├── core.clj           # Main public API
+│   ├── base.clj           # Cache wrappers and backend extension points
+│   ├── config.clj         # Configuration constants
+│   ├── mount.clj          # Mount point implementations and binding
+│   ├── caffeine.clj       # Caffeine builder and backend lifecycle
 │   ├── caffeine/config.clj # Caffeine-specific config keys
-│   ├── multi.clj          # Tiered cache implementations (47 lines)
-│   └── ns_scan.clj        # Namespace scanning utility (47 lines)
+│   ├── multi.clj          # Registers multi-cache backends
+│   └── ns_scan.clj        # Namespace scanning utility
 │
 ├── java/memento/          # Java source files (performance-critical code)
-│   ├── base/              # Core interfaces
+│   ├── base/              # Shared cache abstractions
 │   │   ├── ICache.java    # Main cache interface
 │   │   ├── Segment.java   # Function binding info
 │   │   ├── CacheKey.java  # Composite key (id + args)
-│   │   ├── EntryMeta.java # Cached value wrapper with metadata
+│   │   ├── EntryMeta.java # Return value metadata (secondary IDs and do-not-cache)
+│   │   ├── CacheEntry.java # Stored value with a write epoch
 │   │   ├── InvalidationTimeline.java # Active secondary-ID invalidation tracking
 │   │   ├── InvalidationClock.java # Global monotonic epoch source
 │   │   └── Durations.java
@@ -48,6 +50,7 @@ memento/
 │   ├── caffeine/          # Caffeine implementation
 │   │   ├── CaffeineCache_.java
 │   │   ├── Expiry.java
+│   │   ├── IndexedCacheEntry.java
 │   │   ├── SecondaryIndex.java
 │   │   └── SpecialPromise.java
 │   └── multi/             # Multi-cache implementations
@@ -57,13 +60,18 @@ memento/
 │       └── DaisyChainCache.java
 │
 ├── test/memento/          # Test files
-│   ├── core_test.clj      # Main API tests (429 lines)
-│   ├── caffeine_test.clj  # Cache builder tests (58 lines)
-│   ├── multi_test.clj     # Multi-cache tests (67 lines)
-│   ├── mount_test.clj     # Mount point tests (112 lines)
-│   └── ns_scan_test.clj   # Namespace scanning tests (22 lines)
+│   ├── caffeine_test.clj  # Cache builder, storage, and eviction
+│   ├── core_test.clj      # Main API
+│   ├── defmemo_test.clj   # Macro metadata and direct linking
+│   ├── invalidation_timeline_test.clj # Invalidation timeline and wait behavior
+│   ├── mount_test.clj     # Binding, scoped caches, and multimethods
+│   ├── multi_test.clj     # Multi-cache composition
+│   ├── ns_scan_test.clj   # Namespace scanning
+│   ├── secondary_index_test.clj # Secondary-ID invalidation
+│   └── variable_expiry_test.clj  # Per-entry TTL and fade
 │
 ├── doc/                   # Documentation markdown files
+├── build.clj               # Compiles Java, runs tests, and packages releases
 └── deps.edn               # Project dependencies
 ```
 
@@ -74,7 +82,7 @@ memento/
 1. **Cache**: An instance of `ICache` that stores key-value pairs. One cache can back multiple functions.
 
 2. **MountPoint**: Connects a function to a cache. Contains:
-   - Reference to the cache (or tag for dynamic lookup)
+   - Reference to the cache, with thread-local overrides for tagged mounts
    - Segment information (function, key-fn, id, config)
    - Event handler
 
@@ -124,13 +132,16 @@ Clojure is used for:
 
 ## Cache Types
 
-### Primary: Caffeine (`:memento.core/caffeine`)
+### Caffeine (`:memento.core/caffeine`)
 - High-performance Java caching library
-- Supports: size limits, TTL, fade (access-based), soft references
-- Default cache type
+- Supports size limits, TTL, fade (access-based), soft references, and secondary-ID invalidation
+
+### Lite (`:memento.core/lite`)
+- Caffeine cache without secondary-index tracking or secondary-ID invalidation
 
 ### None (`:memento.core/none`)
 - No-op cache, doesn't cache anything
+- Default cache type when `mc/type` is omitted, unless `mc/*default-type*` is overridden
 - Used when caching is globally disabled
 
 ### Multi-Cache Types
@@ -167,7 +178,7 @@ Clojure is used for:
 
 ### Memoization
 ```clojure
-(m/memo fn-or-var)                    ; Memoize with defaults
+(m/memo fn-or-var)                    ; Memoize using metadata and defaults
 (m/memo fn-or-var conf)               ; Memoize with config
 (m/memo fn-or-var mount-conf cache)   ; Memoize with separate configs
 (m/defmemo name [args] body)          ; Define memoized function
@@ -221,14 +232,14 @@ Clojure is used for:
 ## Important Implementation Details
 
 ### Concurrency
-- Single ongoing load per key (Caffeine handles this)
-- If key invalidated during load, load is repeated
-- `InvalidationTimeline` coordinates active secondary-ID invalidations
-- Loading thread is interrupted on secondary-ID invalidation
+- Concurrent calls join one load per key while its `SpecialPromise` remains in the cache.
+- Invalidation can discard an overlapping load and make callers retry.
+- `InvalidationTimeline` tracks secondary-ID lockouts, including those that start and finish during a load.
+- Invalidation interrupts an in-flight loader when it finds its promise. For a first load with result-derived IDs, the timeline detects the overlap when the result is ready.
 
 ### Secondary Index
 - Entries can carry arbitrary secondary IDs via `with-sec-id`
-- `SecondaryIndex` (Java) maintains secondary-ID-to-key mappings
+- `SecondaryIndex` (Java) maintains a JVM-wide mapping from secondary IDs to weak references to indexed entries and their caches
 - Enables efficient targeted invalidation
 
 ### Reload Guards
@@ -240,7 +251,7 @@ Clojure is used for:
 
 Run tests with:
 ```bash
-clj -T:build test     # Compiles Java sources and runs tests
+clj -T:build test     # Clears stale compiled Memento classes, recompiles Java, and runs tests
 clj -X:test           # Runs tests (assumes Java is already compiled)
 ```
 
