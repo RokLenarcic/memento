@@ -116,6 +116,14 @@ public class CaffeineCache_ implements ICache {
 
     @Override
     public Object cached(Segment segment, ISeq args) {
+        return cached(segment, args, null);
+    }
+
+    /**
+     * Use a caller-supplied loader on a miss. A null loader uses the segment's own function.
+     * Multi-caches use this overload so hits do not need a replacement segment or loader wrapper.
+     */
+    public Object cached(Segment segment, ISeq args, BiFunction<Segment, ISeq, Object> loader) {
         CacheKey key = keyFn.apply(segment, args);
         Object cached = delegate.get(key, promiseFactory);
         if (cached instanceof CacheEntry) {
@@ -129,10 +137,11 @@ public class CaffeineCache_ implements ICache {
                 }
             }
         }
-        return cachedSlow(segment, args, key, cached);
+        return cachedSlow(segment, args, key, cached, loader);
     }
 
-    private Object cachedSlow(Segment segment, ISeq args, CacheKey key, Object cached) {
+    private Object cachedSlow(Segment segment, ISeq args, CacheKey key, Object cached,
+                              BiFunction<Segment, ISeq, Object> loader) {
         IPersistentSet lockedOutIds = null;
         do {
             if (cached == null) {
@@ -159,9 +168,13 @@ public class CaffeineCache_ implements ICache {
                         if (promise.isInvalid()) {
                             continue;
                         }
-                        // calculate value
-                        IFn f = segment.getF();
-                        Object result = f instanceof RestFn ? f.applyTo(args) : AFn.applyToHelper(f, args);
+                        Object result;
+                        if (loader == null) {
+                            IFn f = segment.getF();
+                            result = f instanceof RestFn ? f.applyTo(args) : AFn.applyToHelper(f, args);
+                        } else {
+                            result = loader.apply(segment, args);
+                        }
                         if (retFn != null) {
                             result = retFn.invoke(args, result);
                         }

@@ -20,10 +20,14 @@ public class Segment {
     private final IPersistentMap conf;
 
     public Segment(IFn f, IFn keyFn, Object id, IPersistentMap conf) {
+        this(f, keyFn, id, Util.hasheq(id), conf);
+    }
+
+    private Segment(IFn f, IFn keyFn, Object id, int idHash, IPersistentMap conf) {
         this.f = f;
         this.keyFn = keyFn;
         this.id = id;
-        this.idHash = Util.hasheq(id);
+        this.idHash = idHash;
         this.conf = conf;
     }
 
@@ -58,11 +62,11 @@ public class Segment {
 
     @Override
     public int hashCode() {
-        return 31 * Objects.hashCode(keyFn) + Util.hasheq(id);
+        return 31 * Objects.hashCode(keyFn) + idHash;
     }
 
     public Segment withFn(IFn newF) {
-        return new Segment(newF, keyFn, id, conf);
+        return new Segment(newF, keyFn, id, idHash, conf);
     }
 
     @Override

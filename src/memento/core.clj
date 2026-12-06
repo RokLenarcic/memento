@@ -112,9 +112,12 @@
     (when (mount/prim-hinted? name-meta init)
       (throw (IllegalArgumentException.
                (str "defmemo " name-sym ": primitive type hints are not supported on memoized functions"))))
-    `(let [~@bindings]
-       (def ~(with-meta name-sym var-meta)
-         (mount/bind-var-fn ~init (var ~(with-meta name-sym nil)) ~conf-map)))))
+    ;; Give the stack frame a recognizable name without shadowing recursive calls to the var.
+    (let [fn-name (gensym (str (name name-sym) "__"))
+          named-init (with-meta (list* (first init) fn-name (rest init)) (meta init))]
+      `(let [~@bindings]
+         (def ~(with-meta name-sym var-meta)
+           (mount/bind-var-fn ~named-init (var ~(with-meta name-sym nil)) ~conf-map))))))
 
 (defn active-cache
   "Return Cache instance from the function, if present."
@@ -169,9 +172,9 @@
   (when-let [^IMountPoint mp (mount/mount-point f)] (.getTags mp)))
 
 (defn mounts-by-tag
-  "Returns a sequence of MountPoint instances used by memoized functions which are tagged by this tag."
+  "Returns the set of mount points for memoized functions with this tag."
   [tag]
-  (get @mount/tags tag []))
+  (get @mount/tags tag #{}))
 
 (defn caches-by-tag
   "Returns a vector of distinct caches that are mounted with a tag."
@@ -186,9 +189,7 @@
   [f-or-tag evt]
   (if (instance? IMountPoint f-or-tag)
     (.handleEvent ^IMountPoint f-or-tag evt)
-    (->> (mounts-by-tag f-or-tag)
-         (eduction (map #(.handleEvent ^IMountPoint % evt)))
-         dorun)))
+    (run! #(.handleEvent ^IMountPoint % evt) (mounts-by-tag f-or-tag))))
 
 (declare start-invalidation!)
 

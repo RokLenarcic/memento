@@ -121,7 +121,7 @@ public final class InvalidationTimeline {
      * @throws InterruptedException if the waiting thread is interrupted
      */
     public void awaitQuiescent(Set<?> ids) throws InterruptedException {
-        if (ids == null || ids.isEmpty()) {
+        if (!hasActiveInvalidation(ids)) {
             return;
         }
         long startedAt = System.nanoTime();

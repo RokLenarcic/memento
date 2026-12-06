@@ -2,8 +2,12 @@ package memento.multi;
 
 import clojure.lang.IPersistentMap;
 import clojure.lang.ISeq;
+import clojure.lang.RestFn;
 import memento.base.ICache;
 import memento.base.Segment;
+import memento.caffeine.CaffeineCache_;
+
+import java.util.function.BiFunction;
 
 public abstract class MultiCache implements ICache {
     protected final ICache cache;
@@ -21,6 +25,29 @@ public abstract class MultiCache implements ICache {
     @Override
     public IPersistentMap conf() {
         return conf;
+    }
+
+    protected final Object cachedWithLoader(Segment segment, ISeq args, BiFunction<Segment, ISeq, Object> loader) {
+        // Subclasses may override ICache.cached or Segment.withFn.
+        if (cache.getClass() == CaffeineCache_.class && segment.getClass() == Segment.class) {
+            return ((CaffeineCache_) cache).cached(segment, args, loader);
+        }
+        return cache.cached(segment.withFn(new RestFn() {
+            @Override
+            public int getRequiredArity() {
+                return 0;
+            }
+
+            @Override
+            protected Object doInvoke(Object args) {
+                return applyTo((ISeq) args);
+            }
+
+            @Override
+            public Object applyTo(ISeq arglist) {
+                return loader.apply(segment, arglist);
+            }
+        }), args);
     }
 
     @Override

@@ -218,8 +218,13 @@
     (let [cached (memo identity :person)
           cached2 (memo identity [:actor :dog])
           cached3 (memo identity {mc/tags :x})]
-      (is (= [[:person] [:actor :dog] [:x]]
-             [(tags cached) (tags cached2) (tags cached3)])))))
+       (is (= [[:person] [:actor :dog] [:x]]
+              [(tags cached) (tags cached2) (tags cached3)])))))
+
+(deftest mounts-by-tag-test
+  (let [cached (memo identity ::known-tag)]
+    (is (= [#{(.getMp ^memento.mount.Cached cached)} #{}]
+           [(mounts-by-tag ::known-tag) (mounts-by-tag ::unknown-tag)]))))
 
 (deftest caches-by-tag-test
   (let [tag ::caches-by-tag-distinct

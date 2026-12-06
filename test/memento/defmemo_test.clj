@@ -115,5 +115,16 @@
              '(m/defmemo f {mc/type mc/caffeine} [n]
                 (swap! calls inc)
                 (if (zero? n) 0 (+ n (f (dec n)))))
-             '(defn g [n] (f n))
-             '[(g 5) (g 6) (g 6) @calls (m/memoized? f)])))))
+              '(defn g [n] (f n))
+              '[(g 5) (g 6) (g 6) @calls (m/memoized? f)])))))
+
+(deftest defmemo-names-stack-frames-test
+  (let [frame (eval-in-temp-ns
+                {}
+                '(m/defmemo lookup-user {mc/type mc/caffeine} []
+                   (throw (ex-info "No user" {})))
+                '(try
+                   (lookup-user)
+                   (catch clojure.lang.ExceptionInfo ex
+                     (.getClassName ^StackTraceElement (first (.getStackTrace ex))))))]
+    (is (re-find #"\$lookup_user__" frame))))
