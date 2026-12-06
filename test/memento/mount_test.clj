@@ -33,8 +33,24 @@
     1 {:memento.core/tags [1]}
     [1 2 3] {:memento.core/tags [1 2 3]}))
 
-(deftest update-existing-test
-  (is (= {:a 1 :b 2} (m/update-existing {:a 1 :b 1} [:b :c] inc))))
+(deftest update-scoped-caches-test
+  (let [tag ::scoped-helper-tag
+        c1 (core/create {mc/type mc/caffeine})
+        c2 (core/create {mc/type mc/caffeine})
+        c3 (core/create {mc/type mc/caffeine})
+        mp (m/create-mount inc c1 {mc/tags [tag]})]
+    (try
+      (let [outer (m/update-scoped-caches nil tag (fn [cur]
+                                                    (is (identical? c1 cur))
+                                                    c2))
+            inner (m/update-scoped-caches outer tag (fn [cur]
+                                                      (is (identical? c2 cur))
+                                                      c3))]
+        (is (= {:outer-cache true :inner-cache true}
+               {:outer-cache (identical? c2 (get outer mp))
+                :inner-cache (identical? c3 (get inner mp))})))
+      (finally
+        (.run (TagsUnloader. mp))))))
 
 (deftest split-conf-test
   (are [conf expected] (= expected (m/split-conf conf))
@@ -60,6 +76,9 @@
       {mc/tags [:a] mc/cache c}
       [{mc/tags [:a]} c]
 
+      {mc/tags [:a] mc/ttl 5 mc/fade 10 mc/cache c}
+      [{mc/tags [:a] mc/ttl 5 mc/fade 10} c]
+
       {:doc "plain"}
       [{} {}]
 
@@ -77,7 +96,9 @@
     {:arglists '(quote ([^long x]))} true
     {:arglists '(quote ([x] ^double [x y]))} true
     {:arglists '([x {:keys [^long y]}])} false
-    {:tag 'long :arglists '([x])} true))
+    {:tag 'long :arglists '([x])} true)
+  (is (true? (m/prim-hinted? {:arglists '([x])} '(fn ([^long x] x)))))
+  (is (false? (m/prim-hinted? {:arglists '([x])} '(fn ([^String x] x))))))
 
 (defn test-fn [x] nil)
 (def test-fn-saved test-fn)
@@ -137,14 +158,28 @@
 (core/memo #'odd-even {mc/type mc/caffeine})
 
 (deftest bind-mode-and-mount-edge-cases-test
-  (testing "mc/bind-mode works with 2-arg memo"
-    (let [f1 (core/memo inc {mc/type mc/caffeine})
+  (testing "mc/bind-mode :keep, :new, and :stack work with 2-arg memo"
+    (let [calls (atom 0)
+          base-fn (fn [x] (swap! calls inc) (inc x))
+          f1 (core/memo base-fn {mc/type mc/caffeine})
           f-keep (core/memo f1 {mc/type mc/caffeine mc/bind-mode :keep})
-          f-new (core/memo f1 {mc/type mc/caffeine mc/bind-mode :new})]
-      (is (= {:kept true :replaced true}
-             {:kept (identical? f1 f-keep)
-              :replaced (and (not (identical? f1 f-new))
-                             (identical? inc (core/memo-unwrap f-new)))}))))
+          f-new (core/memo f1 {mc/type mc/caffeine mc/bind-mode :new})
+          f-stack (core/memo f1 {mc/type mc/caffeine mc/bind-mode :stack})]
+      (f-stack 1)
+      (core/memo-clear! f-stack)
+      ;; Clearing outer stacked cache still hits inner f1 cache
+      (let [after-outer-clear (f-stack 1)]
+        (is (= {:kept true
+                :replaced true
+                :stack-unwrap true
+                :after-outer-clear 2
+                :calls 1}
+               {:kept (identical? f1 f-keep)
+                :replaced (and (not (identical? f1 f-new))
+                               (identical? base-fn (core/memo-unwrap f-new)))
+                :stack-unwrap (identical? base-fn (core/memo-unwrap f-stack))
+                :after-outer-clear after-outer-clear
+                :calls @calls})))))
   (testing "empty tags, nil id, and nil seed are handled safely"
     (let [f (core/memo inc {mc/type mc/caffeine mc/tags [] mc/id nil mc/seed nil})]
       (is (= {:result 2
@@ -157,13 +192,31 @@
 (deftest segment-equals-hashcode-test
   (let [s1 (Segment. inc identity :seg {})
         s2 (.withFn s1 dec)
-        s-null-id (Segment. inc identity nil {})]
+        s-null-id (Segment. inc identity nil {})
+        s-int (Segment. inc identity (int 1) {})
+        s-long (Segment. inc identity (long 1) {})]
     (is (= {:eq true
             :hash-eq true
-            :null-id-eq true}
+            :null-id-eq true
+            :equiv-id true
+            :equiv-hash true}
            {:eq (.equals s1 s2)
             :hash-eq (= (.hashCode s1) (.hashCode s2))
-            :null-id-eq (.equals s-null-id (.withFn s-null-id dec))}))))
+            :null-id-eq (.equals s-null-id (.withFn s-null-id dec))
+            :equiv-id (.equals s-int s-long)
+            :equiv-hash (= (.hashCode s-int) (.hashCode s-long))}))))
+
+(deftest with-caches-preserves-newly-created-unrelated-tagged-fn-test
+  (let [calls (atom 0)
+        f-scope (core/memo identity {mc/tags [::scope-a] mc/type mc/caffeine})]
+    (core/with-caches ::scope-a (constantly (core/create {mc/type mc/caffeine}))
+      (let [f-late (core/memo (fn [x] (swap! calls inc) (* x 2))
+                              {mc/tags [::scope-b] mc/type mc/caffeine})]
+        (is (= {:first 10 :second 10 :calls 1 :scope-a-works 1}
+               {:first (f-late 5)
+                :second (f-late 5)
+                :calls @calls
+                :scope-a-works (f-scope 1)}))))))
 
 (deftest tagged-mount-point-identity-on-reload-test
   (let [tag ::reload-identity-tag

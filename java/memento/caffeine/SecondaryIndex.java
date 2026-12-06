@@ -3,14 +3,11 @@ package memento.caffeine;
 import clojure.lang.ISeq;
 import clojure.lang.IPersistentSet;
 import clojure.lang.Util;
-import memento.base.CacheEntry;
-import memento.base.CacheKey;
 import memento.base.EntryMeta;
 import memento.base.InvalidationTimeline;
 
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -49,14 +46,14 @@ public final class SecondaryIndex {
         }
     }
 
-    void add(CaffeineCache_ cache, CacheKey key, CacheEntry entry) {
+    void add(CaffeineCache_ cache, IndexedCacheEntry entry) {
         ensureCleanerStarted();
         ISeq ids = entry.getSecIds().seq();
         while (ids != null) {
             EquivKey id = lookupKey(ids.first());
             lookup.compute(id, (ignored, current) -> {
                 Set<IndexEntry> entries = current == null ? ConcurrentHashMap.newKeySet() : current;
-                entries.add(new IndexEntry(id, entries, cache, key, entry.getWriteEpoch(), evicted));
+                entries.add(new IndexEntry(id, entries, cache, entry, evicted));
                 return entries;
             });
             ids = ids.next();
@@ -79,11 +76,11 @@ public final class SecondaryIndex {
         for (Object id : invalidation.ids()) {
             Set<IndexEntry> entries = lookup.remove(lookupKey(id));
             if (entries != null) {
-                for (IndexEntry entry : entries) {
-                    CaffeineCache_ cache = entry.cache();
-                    CacheKey key = entry.key();
-                    if (cache != null && key != null) {
-                        cache.invalidateIndexed(key, entry.writeEpoch());
+                for (IndexEntry pointer : entries) {
+                    CaffeineCache_ cache = pointer.cache.get();
+                    IndexedCacheEntry entry = pointer.entry.get();
+                    if (cache != null && entry != null) {
+                        cache.invalidateIndexed(entry.getKey(), entry.getWriteEpoch());
                     }
                 }
             }
@@ -107,12 +104,12 @@ public final class SecondaryIndex {
         timeline.awaitQuiescent((Set<?>) ids);
     }
 
-    void removeKeys(CaffeineCache_ cache, CacheKey key, CacheEntry entry) {
+    void removeKeys(CaffeineCache_ cache, IndexedCacheEntry entry) {
         ISeq ids = entry.getSecIds().seq();
         while (ids != null) {
             EquivKey id = lookupKey(ids.first());
             lookup.computeIfPresent(id, (ignored, entries) -> {
-                    entries.remove(new IndexEntry(id, entries, cache, key, entry.getWriteEpoch(), null));
+                    entries.remove(new IndexEntry(id, entries, cache, entry, null));
                     return entries.isEmpty() ? null : entries;
                 });
             ids = ids.next();
@@ -123,30 +120,16 @@ public final class SecondaryIndex {
         private final EquivKey id;
         private final Set<IndexEntry> home;
         private final WeakReference<CaffeineCache_> cache;
-        private final WeakReference<CacheKey> key;
+        private final WeakReference<IndexedCacheEntry> entry;
         private final int hash;
-        private final long writeEpoch;
 
-        private IndexEntry(EquivKey id, Set<IndexEntry> home, CaffeineCache_ cache, CacheKey key, long writeEpoch,
+        private IndexEntry(EquivKey id, Set<IndexEntry> home, CaffeineCache_ cache, IndexedCacheEntry entry,
                            ReferenceQueue<Object> queue) {
             this.id = id;
             this.home = home;
-            this.cache = tracked(cache, queue, this::delete);
-            this.key = tracked(key, queue, this::delete);
-            this.hash = Objects.hash(System.identityHashCode(cache), key, writeEpoch);
-            this.writeEpoch = writeEpoch;
-        }
-
-        private CaffeineCache_ cache() {
-            return cache.get();
-        }
-
-        private CacheKey key() {
-            return key.get();
-        }
-
-        private long writeEpoch() {
-            return writeEpoch;
+            this.cache = tracked(cache, queue, this);
+            this.entry = tracked(entry, queue, this);
+            this.hash = 31 * System.identityHashCode(cache) + System.identityHashCode(entry);
         }
 
         private void delete() {
@@ -171,31 +154,32 @@ public final class SecondaryIndex {
                 return false;
             }
             IndexEntry that = (IndexEntry) other;
-            CaffeineCache_ cache = cache();
-            return cache != null && writeEpoch == that.writeEpoch
-                   && cache == that.cache() && Objects.equals(key(), that.key());
+            CaffeineCache_ liveCache = cache.get();
+            IndexedCacheEntry liveEntry = entry.get();
+            return liveCache != null && liveCache == that.cache.get()
+                   && liveEntry != null && liveEntry == that.entry.get();
         }
     }
 
     private static volatile boolean cleanerStarted;
 
-    private <T> WeakReference<T> tracked(T value, ReferenceQueue<Object> queue, Runnable cleanup) {
+    private static <T> WeakReference<T> tracked(T value, ReferenceQueue<Object> queue, IndexEntry owner) {
         if (queue == null) {
             return new WeakReference<>(value);
         }
-        return new TrackedReference<>(value, queue, cleanup);
+        return new TrackedReference<>(value, queue, owner);
     }
 
     private static final class TrackedReference<T> extends WeakReference<T> {
-        private final Runnable cleanup;
+        private final IndexEntry owner;
 
-        private TrackedReference(T value, ReferenceQueue<Object> queue, Runnable cleanup) {
+        private TrackedReference(T value, ReferenceQueue<Object> queue, IndexEntry owner) {
             super(value, queue);
-            this.cleanup = cleanup;
+            this.owner = owner;
         }
 
         private void delete() {
-            cleanup.run();
+            owner.delete();
         }
     }
 

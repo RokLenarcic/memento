@@ -48,7 +48,7 @@ public interface ICache {
     Object ifCached(Segment segment, ISeq args);
 
     /**
-     * Invalidate all the entries linked a mount's single arg list, return Cache
+     * Invalidate all the entries linked to a mount, return Cache.
      *
      * @param segment
      * @return
@@ -56,7 +56,7 @@ public interface ICache {
     ICache invalidate(Segment segment);
 
     /**
-     * Invalidate all the entries linked to a mount, return Cache.
+     * Invalidate the entry linked to a mount's single arg list, return Cache.
      * <p>
      * <b>Concurrency contract:</b> implementations must guarantee that joiners awoken by
      * any signal sent to an in-flight load for this key either (a) observe the entry as
@@ -64,13 +64,10 @@ public interface ICache {
      * {@link CacheEntry} from a load that started <i>after</i> this invalidation. They must
      * never observe the value of the just-invalidated promise.
      * <p>
-     * Caffeine-backed implementations achieve this by removing the entry from the delegate
-     * map <i>before</i> signalling {@code SpecialPromise.invalidate()} — the map-level CAS
-     * interlocks with the loader's subsequent {@code deliver}/publish step. Backends without
-     * such atomic interlock (e.g. Redis) achieve it by signalling the promise first: the
-     * loader's {@code deliver} then returns false and the loader abandons its write, after
-     * which the primary store is cleared. Either ordering is acceptable provided the above
-     * guarantee holds.
+     * Caffeine-backed implementations mark a resident promise invalid and remove it in the
+     * same per-key map operation, so a failed publication can distinguish an explicit clear
+     * from policy eviction. Other backends may signal and clear storage separately, provided
+     * the loader cannot publish the invalidated promise's result.
      * <p>
      * Note: in-flight loaders may have their thread interrupt flag set as a side
      * effect of this call. Loader paths that catch {@link Throwable} clear the

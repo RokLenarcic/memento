@@ -1,5 +1,33 @@
 # Migration Guide
 
+## Unreleased Breaking Changes
+
+If upgrading past 3.0.89:
+
+1. **Root-level metadata config & `mc/mount` removed**:
+   - `defmemo`, 1-arg `memo`, and `ns-scan` now read Memento config keys directly from the root of var metadata instead of nested under `mc/cache` and `mc/mount`.
+   - `mc/mount` (`:memento.core/mount`) has been removed.
+   - `mc/cache` (`:memento.core/cache`) is now reserved for passing an `ICache` instance or a cache-only config map.
+   - `ns-scan/attach-caches` matches vars with `mc/type`, `mc/cache`, or `mc/tags` metadata.
+   ```clojure
+   ;; Old
+   (m/defmemo get-user
+     {mc/cache {mc/type mc/caffeine mc/ttl [5 :m]}
+      mc/mount {mc/tags [:request]}}
+     [user-id]
+     ...)
+
+   ;; New
+   (m/defmemo get-user
+     {mc/type mc/caffeine
+      mc/ttl [5 :m]
+      mc/tags [:request]}
+     [user-id]
+     ...)
+   ```
+2. **Primitive type hints rejected in `defmemo`**: `defmemo` now throws at macro-expansion time on `long`/`double` primitive type hints because memoized functions cannot implement primitive invoke interfaces.
+3. **Removed Caffeine options**: `mcc/stats`, `memento.caffeine/stats`, and `mcc/weak-values` have been removed.
+
 ## Migrating to Version 3.0
 
 Version 3.0 removes the deprecated tag-pair invalidation API. Use secondary IDs directly; a composite value such as `[tag id]` preserves the former pairing convention.

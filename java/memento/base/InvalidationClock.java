@@ -27,6 +27,10 @@ public final class InvalidationClock {
         return clock.getAndAdd(count);
     }
 
+    /**
+     * Advance the local clock to at least {@code foreignEpoch}. Intended for external/distributed
+     * cache backends that synchronize invalidation epochs across JVM nodes.
+     */
     public static void foreignUpdate(long foreignEpoch) {
         clock.getAndUpdate(v -> Long.max(foreignEpoch, v));
     }

@@ -8,7 +8,7 @@
            (memento.base EntryMeta ICache Segment)
            (memento.mount Cached CachedFn CachedMultiFn IMountPoint WrappedFn)))
 
-(def ^:dynamic *caches* "Contains map of mount point to cache instance" {})
+(def ^:dynamic *caches* "Contains thread-local map of mount point to scoped cache override, or nil." nil)
 (def tags "Map tag to mount-point" (atom {}))
 
 (derive ::conf ::config/conf)
@@ -38,13 +38,6 @@
              {}
              index))
 
-(deftype TagsUnloader [cache-mount]
-  Runnable
-  (run [this]
-    (swap! tags dissoc-cache-tags cache-mount)
-    (alter-var-root #'*caches* dissoc cache-mount)
-    nil))
-
 (defrecord UntaggedMountPoint [^ICache cache ^Segment segment evt-handler]
   IMountPoint
   (asMap [this] (.asMap cache segment))
@@ -58,19 +51,29 @@
   (addEntries [this args-to-vals] (.addEntries cache segment args-to-vals))
   (segment [this] segment))
 
-(deftype TaggedMountPoint [tags ^Segment segment evt-handler]
+(deftype TaggedMountPoint [tags ^Segment segment evt-handler ^clojure.lang.Atom root-cache-atom]
   IMountPoint
-  (asMap [this] (.asMap ^ICache (*caches* this base/no-cache) segment))
-  (cached [this args] (EntryMeta/unwrap (.cached ^ICache (*caches* this base/no-cache) segment args)))
-  (ifCached [this args] (EntryMeta/unwrap (.ifCached ^ICache (*caches* this base/no-cache) segment args)))
+  (mountedCache [this]
+    (if-let [overrides *caches*]
+      (get overrides this @root-cache-atom)
+      @root-cache-atom))
+  (asMap [this] (.asMap ^ICache (.mountedCache this) segment))
+  (cached [this args] (EntryMeta/unwrap (.cached ^ICache (.mountedCache this) segment args)))
+  (ifCached [this args] (EntryMeta/unwrap (.ifCached ^ICache (.mountedCache this) segment args)))
   (getTags [this] tags)
   (handleEvent [this evt] (evt-handler this evt))
-  (invalidate [this args] (.invalidate ^ICache (*caches* this base/no-cache) segment args))
-  (invalidateAll [this] (.invalidate ^ICache (*caches* this base/no-cache) segment))
-  (mountedCache [this] (*caches* this base/no-cache))
+  (invalidate [this args] (.invalidate ^ICache (.mountedCache this) segment args))
+  (invalidateAll [this] (.invalidate ^ICache (.mountedCache this) segment))
   (addEntries [this args-to-vals]
-    (.addEntries ^ICache (*caches* this base/no-cache) segment args-to-vals))
+    (.addEntries ^ICache (.mountedCache this) segment args-to-vals))
   (segment [this] segment))
+
+(deftype TagsUnloader [^TaggedMountPoint cache-mount]
+  Runnable
+  (run [this]
+    (swap! tags dissoc-cache-tags cache-mount)
+    (reset! (.-root-cache-atom cache-mount) base/no-cache)
+    nil))
 
 (defn mounted-cache [^IMountPoint mp] (.mountedCache mp))
 
@@ -106,8 +109,7 @@
                     (sequential? raw-tags) (when (seq raw-tags) (vec raw-tags))
                     :else [raw-tags])]
     (if wrapped-t
-      (let [mp (->TaggedMountPoint wrapped-t segment evt-fn)]
-        (alter-var-root #'*caches* assoc mp cache)
+      (let [mp (->TaggedMountPoint wrapped-t segment evt-fn (atom cache))]
         (swap! tags assoc-cache-tags wrapped-t mp)
         mp)
       (->UntaggedMountPoint cache segment evt-fn))))
@@ -170,10 +172,10 @@
       [(or root-mount {}) (or root-cache {})]
 
       (instance? ICache explicit-cache)
-      (do
-        (when (seq root-cache)
+      (let [cache-only-keys (dissoc root-cache config/ttl config/fade)]
+        (when (seq cache-only-keys)
           (throw (ex-info "Cannot combine an ICache instance in :memento.core/cache with cache configuration keys at metadata root"
-                          {:cache-keys (keys root-cache)})))
+                          {:cache-keys (keys cache-only-keys)})))
         [(or root-mount {}) explicit-cache])
 
       (map? explicit-cache)
@@ -185,18 +187,32 @@
 
 (def prim-tags "Type hints that produce primitive invoke interfaces." '#{long double})
 
+(defn- params-prim-hinted? [params]
+  (let [prim? #(contains? prim-tags (:tag (meta %)))]
+    (and (vector? params)
+         (or (prim? params)
+             (some #(and (symbol? %) (prim? %)) params)))))
+
+(defn- init-fn-arglists [init-form]
+  (when (and (seq? init-form) (#{'fn 'fn* 'clojure.core/fn} (first init-form)))
+    (let [tail (next init-form)
+          tail (if (symbol? (first tail)) (next tail) tail)]
+      (cond
+        (vector? (first tail)) [(first tail)]
+        (seq? (first tail)) (map first tail)))))
+
 (defn prim-hinted?
-  "True if var meta (as produced by defn) specifies primitive type hints in return tag or
+  "True if var meta (or expanded fn form) specifies primitive type hints in return tag or
   arglists, which produce IFn$LL style call sites that a cached function cannot satisfy."
-  [var-meta]
-  (let [arglists (:arglists var-meta)
-        arglists (if (and (seq? arglists) (= 'quote (first arglists))) (second arglists) arglists)
-        prim? #(contains? prim-tags (:tag (meta %)))]
-    (boolean
-      (or (contains? prim-tags (:tag var-meta))
-          (some (fn [params]
-                  (or (prim? params) (some #(and (symbol? %) (prim? %)) params)))
-                arglists)))))
+  ([var-meta]
+   (prim-hinted? var-meta nil))
+  ([var-meta init-form]
+   (let [arglists (:arglists var-meta)
+         arglists (if (and (seq? arglists) (= 'quote (first arglists))) (second arglists) arglists)]
+     (boolean
+       (or (contains? prim-tags (:tag var-meta))
+           (some params-prim-hinted? arglists)
+           (some params-prim-hinted? (init-fn-arglists init-form)))))))
 
 (defn bind
   "Bind a cache to a fn or var. Internal function."
@@ -236,17 +252,22 @@
   [obj]
   (when (instance? IMountPoint obj) obj))
 
-(defn update-existing
-  "Convenience function. Updates ks's that are present with the provided update fn."
-  [m ks update-fn]
-  (reduce #(if-let [kv (find %1 %2)] (assoc %1 %2 (update-fn (val kv))) %1) m ks))
+(defn update-scoped-caches
+  "Returns updated thread-local override map for all mount points tagged with tag."
+  [overrides tag cache-fn]
+  (reduce (fn [m ^TaggedMountPoint mp]
+            (let [cur (if (and overrides (contains? overrides mp))
+                        (get overrides mp)
+                        @(.-root-cache-atom mp))]
+              (assoc m mp (cache-fn cur))))
+          (or overrides {})
+          (get @tags tag [])))
 
-(defn alter-caches-mapping
-  "Internal function. Modifies entire tagged cache map with the provided function.
-   Applies the function as (fn [*caches* refs & other-update-fn-args])"
-  [tag update-fn & update-fn-args]
-  (let [refs (get @tags tag [])
-        update-fn #(apply update-fn % refs update-fn-args)]
-    (if (.getThreadBinding #'*caches*)
-      (var-set #'*caches* (update-fn *caches*))
-      (alter-var-root #'*caches* update-fn))))
+(defn update-tag-caches!
+  "Internal function. Updates caches for all mount points with the given tag.
+  If *caches* has a thread-local binding (inside with-caches), updates that binding;
+  otherwise updates each mount point's root cache atomically."
+  [tag cache-fn]
+  (if (.getThreadBinding #'*caches*)
+    (var-set #'*caches* (update-scoped-caches *caches* tag cache-fn))
+    (run! #(swap! (.-root-cache-atom ^TaggedMountPoint %) cache-fn) (get @tags tag []))))

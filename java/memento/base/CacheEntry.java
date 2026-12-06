@@ -7,7 +7,7 @@ import clojure.lang.PersistentHashSet;
  * Internal cache storage entry. User code may return EntryMeta to annotate a
  * result, but completed cache values are stored as CacheEntry.
  */
-public final class CacheEntry extends EntryMeta {
+public class CacheEntry extends EntryMeta {
     private final long writeEpoch;
 
     public CacheEntry(Object value, IPersistentSet secIds, long writeEpoch) {
@@ -26,25 +26,25 @@ public final class CacheEntry extends EntryMeta {
         return new CacheEntry(result, PersistentHashSet.EMPTY, writeEpoch);
     }
 
-    public Object getValue() {
+    public final Object getValue() {
         return v;
     }
 
-    public long getWriteEpoch() {
+    public final long getWriteEpoch() {
         return writeEpoch;
     }
 
-    public boolean hasSecId(Object secId) {
+    public final boolean hasSecId(Object secId) {
         return secIds.contains(secId);
     }
 
     @Override
-    public boolean equals(Object o) {
+    public final boolean equals(Object o) {
         return this == o;
     }
 
     @Override
-    public int hashCode() {
+    public final int hashCode() {
         return System.identityHashCode(this);
     }
 }

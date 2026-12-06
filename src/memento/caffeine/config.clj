@@ -8,12 +8,12 @@
 (def removal-listener
   "Cache setting, corresponds to .removalListener on Caffeine.
 
-  A function of four arguments (fn [f key value removal-cause] nil),
+  A function of four arguments (fn [id key value removal-cause] nil),
   that will be called whenever an entry is removed.
 
   The four arguments are:
 
-  - the function being cached
+  - the segment ID (var name, custom mc/id, or the function being cached)
   - the key (arg-list transformed by key-fn if any)
   - the value (after ret-fn being applied)
   - com.github.benmanes.caffeine.cache.RemovalCause
@@ -31,13 +31,13 @@
   :memento.caffeine/weight<)
 
 (def kv-weight
-  "Cache setting, a function of 3 arguments (fn [f key value] int-weight),
+  "Cache setting, a function of 3 arguments (fn [id key value] int-weight),
   that will be used to determine the weight of entries.
 
   It should return an int, the weight of the entry.
 
   The 3 arguments are:
-  - the first argument is the function being cached
+  - the first argument is the segment ID (var name, custom mc/id, or the function being cached)
   - the second argument is the key (arg-list transformed by key-fn if any)
   - the third argument is the value (after ret-fn being applied)"
   :memento.caffeine/kv-weight)

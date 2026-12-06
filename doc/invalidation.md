@@ -17,7 +17,7 @@ Cached data becomes stale when the underlying data changes. Good invalidation en
 ```clojure
 (require '[memento.core :as m])
 
-(m/memo-clear! get-user)  ; Clears all cached results for get-user
+(m/memo-clear! get-user)  ; Clears all entries for get-user in its active cache
 ```
 
 ### Clear a Specific Entry
@@ -378,7 +378,7 @@ Invalidate based on events from a message queue:
 
 ### Single Load Per Key
 
-If multiple threads request the same uncached key simultaneously, only one actually calls the function. The others wait and receive the same result.
+If multiple threads request the same uncached key while its load is in the cache, only one calls the function. The others wait and receive the same result. If the cache expires or evicts the in-flight load, the loader and existing waiters can still receive its uncached result. A later caller can start a new load, and a single-key clear cannot reach a load that was already evicted.
 
 ### Invalidation During Load
 

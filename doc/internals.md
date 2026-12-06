@@ -157,9 +157,10 @@ Secondary-index invalidation is more complex because:
    whether matching entries should be invalidated.
 
 Secondary-index invalidation is backend-owned and does not enumerate mount points. The
-Caffeine backend uses one JVM-wide index containing weak cache/key references and local
-invalidation timeline. Distributed backends can use native indexes and backend-specific
-coordination. Starting
+Caffeine backend uses one JVM-wide index containing weak references to caches and indexed
+entries, plus a local invalidation timeline. Each indexed entry retains its lookup key even if
+Caffeine kept an equivalent key object during replacement. Distributed backends can use native
+indexes and backend-specific coordination. Starting
 all backends before running any potentially slow invalidator gives their lockout windows the
 widest practical overlap; cross-backend atomicity is not implied.
 
@@ -167,8 +168,10 @@ widest practical overlap; cross-backend atomicity is not implied.
 
 1. Publish a `SpecialPromise` for the key. If this thread published it, retain the current
     secondary-invalidation timeline node immediately before invoking the cached function.
-2. Before publishing the result, compare the promise's scalar epoch with the segment and
-    cache invalidation epochs. If the load predates either, discard it and retry.
+2. Before publishing the result, compare the promise's scalar epoch with the latest clear
+    for its segment ID and the latest whole-cache clear, both recorded by the cache instance.
+    If the load predates either, discard it and retry. A whole-cache clear supersedes all
+    earlier segment clears and drops their epoch map.
 3. For a cacheable result with secondary IDs, add its secondary-index entries before calling
     `deliver`, so a subsequent secondary-ID invalidation can find the pending promise. `deliver`
     checks whether any result secondary ID was active at the load's start or began invalidation
@@ -187,7 +190,9 @@ invalidation. A lockout is held open for the whole duration of the invalidating 
 an immediate retry would lose again — and re-run the cached function — for that entire window.
 Instead, a retry that was rejected by a secondary-ID lockout calls
 `InvalidationTimeline.awaitQuiescent` on the offending IDs and parks until the last overlapping
-lockout on any of them ends.
+lockout on any of them ends. When a `SpecialPromise` is rejected due to a secondary-ID lockout,
+it also records the offending IDs so concurrent joiners awoken by the rejection park on the
+same lockout rather than immediately starting redundant loads.
 
 `awaitQuiescent` waits on the same monitor that serializes timeline appends, and end-of-invalidation
 appends signal it. The wait uses a one-minute monotonic deadline. If the condition is still active
@@ -401,6 +406,16 @@ Register with multimethod:
    ;; Invalidate active storage domains when invalidate? is true, then release the lockout.
    nil)
 ```
+
+If your custom backend defines configuration keys outside `memento.*` namespaces and you want
+users to place them directly at the root of function metadata (in `defmemo`, 1-arg `memo`, or
+`ns-scan`), derive those keys from `:memento.config/conf`:
+
+```clojure
+(derive :my.cache/host :memento.config/conf)
+```
+
+Otherwise, users can still pass them inside the `:memento.core/cache` map or in 2-arg/3-arg `memo`.
 
 Use:
 

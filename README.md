@@ -321,6 +321,8 @@ Durations can be numbers (seconds) or `[amount :unit]` pairs:
 | `mc/key-fn` | Transform args to cache key | `(fn [args] ...)` |
 | `mc/ret-fn` | Transform return value | `(fn [args val] ...)` |
 
+With [variable expiry](doc/advanced.md#variable-expiry) (`mcc/expiry`), if both callbacks return `nil` and both `mc/ttl` and `mc/fade` are configured, a write uses the shorter duration. Each cache hit then resets expiry to the full `mc/fade`, so the entry can outlive `mc/ttl`.
+
 See [Configuration Guide](doc/configuration.md) for all options.
 
 ## Further Documentation

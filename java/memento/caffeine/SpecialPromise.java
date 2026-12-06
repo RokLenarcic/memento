@@ -1,5 +1,6 @@
 package memento.caffeine;
 
+import clojure.lang.IPersistentSet;
 import clojure.lang.Util;
 import memento.base.EntryMeta;
 import memento.base.InvalidationTimeline;
@@ -33,27 +34,36 @@ public class SpecialPromise {
     private static final AtomicReferenceFieldUpdater<SpecialPromise, Object> RESULT = AtomicReferenceFieldUpdater.newUpdater(SpecialPromise.class, Object.class, "result");
     private static final AtomicIntegerFieldUpdater<SpecialPromise> STATE = AtomicIntegerFieldUpdater.newUpdater(SpecialPromise.class, "state");
     private final CountDownLatch d = new CountDownLatch(1);
-    private volatile Thread thread;
+    private final Thread thread;
     private final long epoch;
+    private boolean claimed;
     private volatile InvalidationTimeline.Operation timelineStart;
     private volatile Object result;
+    private volatile IPersistentSet rejectedLockoutIds;
+    private volatile boolean superseded;
     private volatile int state = AVAILABLE;
 
-    SpecialPromise(long epoch) {
+    SpecialPromise(long epoch, InvalidationTimeline.Operation start) {
         this.epoch = epoch;
+        this.thread = Thread.currentThread();
+        this.timelineStart = start;
     }
 
     /**
-     * Mark the current thread as the loader and retain its timeline start. Publishing the
-     * owner first lets a concurrent invalidation interrupt it while the pin is installed.
+     * Claim ownership of the load. Returns true exactly once, on the thread that created
+     * this promise. Subsequent calls on the same thread (recursive load) or other threads
+     * (joiners) return false.
      */
-    void startLoad(InvalidationTimeline.Operation start) {
-        thread = Thread.currentThread();
-        timelineStart = start;
+    boolean claimLoad() {
+        if (thread == Thread.currentThread() && !claimed) {
+            claimed = true;
+            return true;
+        }
+        return false;
     }
 
     Object await(Object stackOverflowContext) {
-        if (thread != null && thread == Thread.currentThread()) {
+        if (thread == Thread.currentThread()) {
             throw new StackOverflowError("Recursive load on key: " + stackOverflowContext);
         }
         if (d.getCount() != 0) {
@@ -79,10 +89,7 @@ public class SpecialPromise {
     // Returns true if no segment, cache, or result-derived secondary-ID invalidation
     // predates the load and this call won the result CAS.
     boolean deliver(Object r, long latestInvalidation) {
-        InvalidationTimeline.Operation start = timelineStart;
-        if (epoch <= latestInvalidation
-                || (start != null && r instanceof EntryMeta
-                && SecondaryIndex.INSTANCE.isInvalid(start, (EntryMeta) r))) {
+        if (invalidatedSinceStart(r, latestInvalidation)) {
             RESULT.compareAndSet(this, null, EntryMeta.absent);
             return false;
         }
@@ -91,11 +98,36 @@ public class SpecialPromise {
         return RESULT.compareAndSet(this, null, published);
     }
 
+    private boolean invalidatedSinceStart(Object r, long latestInvalidation) {
+        InvalidationTimeline.Operation start = timelineStart;
+        return epoch <= latestInvalidation || (start != null && r instanceof EntryMeta
+                && SecondaryIndex.INSTANCE.isInvalid(start, (EntryMeta) r));
+    }
+
+    void supersede() {
+        superseded = true;
+    }
+
+    boolean canReturnAfterEviction(Object r, long latestInvalidation) {
+        return !superseded && !invalidatedSinceStart(r, latestInvalidation) && !isInvalid();
+    }
+
 
     void reject() {
         // Force absent regardless of any previously-published value when publication
         // validation fails, so joiners cannot observe a discarded result.
         result = EntryMeta.absent;
+    }
+
+    void reject(IPersistentSet lockedOutIds) {
+        // Record locked-out secondary IDs before publishing absent so joiners
+        // woken by releaseResult() park on the lockout rather than immediately reloading.
+        rejectedLockoutIds = lockedOutIds;
+        result = EntryMeta.absent;
+    }
+
+    IPersistentSet getRejectedLockoutIds() {
+        return rejectedLockoutIds;
     }
 
     boolean deliverException(Throwable t) {
@@ -143,12 +175,9 @@ public class SpecialPromise {
         // invalidate is responsible for removing the entry from the delegate map.
         result = EntryMeta.absent;
         releaseTimeline();
-        Thread t = thread;
-        if (t != null) {
-            if (STATE.compareAndSet(this, AVAILABLE, INTERRUPTING)) {
-                t.interrupt();
-                state = COMPLETE;
-            }
+        if (STATE.compareAndSet(this, AVAILABLE, INTERRUPTING)) {
+            thread.interrupt();
+            state = COMPLETE;
         }
     }
 

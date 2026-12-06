@@ -8,13 +8,40 @@ import memento.base.*;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 
 public class CaffeineCache_ implements ICache {
 
-    private static final AtomicLongFieldUpdater<CaffeineCache_> CACHE_EPOCH_UPDATER =
-            AtomicLongFieldUpdater.newUpdater(CaffeineCache_.class, "cacheEpoch");
+    private static final class InvalidationState {
+        private static final InvalidationState EMPTY = new InvalidationState(InvalidationClock.NO_INVALIDATION_EPOCH);
+
+        final long cacheEpoch;
+        final long latestEpoch;
+        final IPersistentMap segmentEpochs;
+
+        InvalidationState(long cacheEpoch) {
+            this(cacheEpoch, cacheEpoch, PersistentHashMap.EMPTY);
+        }
+
+        InvalidationState(long cacheEpoch, long latestEpoch, IPersistentMap segmentEpochs) {
+            this.cacheEpoch = cacheEpoch;
+            this.latestEpoch = latestEpoch;
+            this.segmentEpochs = segmentEpochs;
+        }
+
+        long lastInvalidation(Object segmentId) {
+            // Only segment clears newer than cacheEpoch are retained.
+            Long segmentEpoch = (Long) segmentEpochs.valAt(segmentId);
+            return segmentEpoch == null ? cacheEpoch : segmentEpoch.longValue();
+        }
+    }
+
+    private static final Function<CacheKey, Object> NEW_PROMISE_TRACKED =
+            ignored -> new SpecialPromise(InvalidationClock.current(), SecondaryIndex.INSTANCE.startOperation());
+
+    private static final Function<CacheKey, Object> NEW_PROMISE_LITE =
+            ignored -> new SpecialPromise(InvalidationClock.current(), null);
 
     private final IPersistentMap conf;
 
@@ -26,21 +53,30 @@ public class CaffeineCache_ implements ICache {
 
     private final Cache<CacheKey, Object> delegate;
     private final boolean secondaryIndex;
+    private final Function<CacheKey, Object> promiseFactory;
 
-    private volatile long cacheEpoch = InvalidationClock.NO_INVALIDATION_EPOCH;
+    private volatile InvalidationState invalidations = InvalidationState.EMPTY;
 
-    private void invalidateCacheAt(long epoch) {
-        long current;
-        do {
-            current = cacheEpoch;
-            if (epoch <= current) {
-                return;
-            }
-        } while (!CACHE_EPOCH_UPDATER.compareAndSet(this, current, epoch));
+    // Claim epochs under the same lock so a cache-wide clear can drop all older segment clears.
+    private synchronized void recordCacheClear() {
+        invalidations = new InvalidationState(InvalidationClock.claimInvalidationEpoch());
     }
 
-    private long lastInvalidation(Segment segment) {
-        return Long.max(segment.getInvalidationEpoch(), cacheEpoch);
+    private synchronized void recordSegmentClear(Object segmentId) {
+        InvalidationState current = invalidations;
+        long epoch = InvalidationClock.claimInvalidationEpoch();
+        invalidations = new InvalidationState(current.cacheEpoch, epoch, current.segmentEpochs.assoc(segmentId, epoch));
+    }
+
+    private boolean isInvalidated(CacheKey key, CacheEntry entry) {
+        InvalidationState state = invalidations;
+        long epoch = entry.getWriteEpoch();
+        // Entries newer than every clear in this cache never need a segment lookup.
+        return epoch <= state.latestEpoch && epoch <= state.lastInvalidation(key.getId());
+    }
+
+    private long lastInvalidation(CacheKey key) {
+        return invalidations.lastInvalidation(key.getId());
     }
 
     private boolean lockedOut(IPersistentSet secIds) {
@@ -60,12 +96,13 @@ public class CaffeineCache_ implements ICache {
                           final IFn retExFn, boolean secondaryIndex) {
         this.conf = conf == null ? PersistentHashMap.EMPTY : conf;
         this.keyFn = keyFn == null ?
-                (segment, args) -> new CacheKey(segment.getId(), segment.getKeyFn().invoke(args)) :
-                (segment, args) -> new CacheKey(segment.getId(), keyFn.invoke(segment.getKeyFn().invoke(args)));
+                (segment, args) -> new CacheKey(segment.getId(), segment.getIdHash(), segment.getKeyFn().invoke(args)) :
+                (segment, args) -> new CacheKey(segment.getId(), segment.getIdHash(), keyFn.invoke(segment.getKeyFn().invoke(args)));
         this.retFn = retFn;
         this.delegate = builder.build();
         this.retExFn = retExFn;
         this.secondaryIndex = secondaryIndex;
+        this.promiseFactory = secondaryIndex ? NEW_PROMISE_TRACKED : NEW_PROMISE_LITE;
     }
 
     @Override
@@ -74,124 +111,154 @@ public class CaffeineCache_ implements ICache {
     }
 
     private static Object entryResult(CacheEntry entry) {
-        return entry.getSecIds().count() == 0 ? entry.getV() : entry;
+        return entry.hasSecIds() ? entry : entry.getV();
     }
 
     @Override
     public Object cached(Segment segment, ISeq args) {
         CacheKey key = keyFn.apply(segment, args);
+        Object cached = delegate.get(key, promiseFactory);
+        if (cached instanceof CacheEntry) {
+            CacheEntry entry = (CacheEntry) cached;
+            if (!isInvalidated(key, entry)) {
+                if (!entry.hasSecIds()) {
+                    return entry.getV();
+                }
+                if (!lockedOut(entry.getSecIds())) {
+                    return entry;
+                }
+            }
+        }
+        return cachedSlow(segment, args, key, cached);
+    }
+
+    private Object cachedSlow(Segment segment, ISeq args, CacheKey key, Object cached) {
         IPersistentSet lockedOutIds = null;
         do {
-            if (lockedOutIds != null) {
-                // A secondary-ID lockout stays open for as long as the invalidating caller's
-                // underlying write takes. Retrying immediately would just lose again for that
-                // whole window, re-running the cached function every time, so wait it out.
-                try {
-                    SecondaryIndex.INSTANCE.awaitQuiescent(lockedOutIds);
-                } catch (InterruptedException e) {
-                    throw Util.sneakyThrow(e);
-                }
-                lockedOutIds = null;
-            }
-            SpecialPromise promise = new SpecialPromise(InvalidationClock.current());
-            Object cached = delegate.asMap().putIfAbsent(key, promise);
             if (cached == null) {
-                CacheEntry indexedEntry = null;
-                try {
-                    memento.base.InvalidationTimeline.Operation operation = secondaryIndex
-                            ? SecondaryIndex.INSTANCE.startOperation()
-                            : null;
-                    promise.startLoad(operation);
-                    // calculate value
-                    IFn f = segment.getF();
-                    Object result = f instanceof RestFn ? f.applyTo(args) : AFn.applyToHelper(f, args);
-                    if (retFn != null) {
-                        result = retFn.invoke(args, result);
+                if (lockedOutIds != null) {
+                    // A secondary-ID lockout stays open for as long as the invalidating caller's
+                    // underlying write takes. Retrying immediately would just lose again for that
+                    // whole window, re-running the cached function every time, so wait it out.
+                    try {
+                        SecondaryIndex.INSTANCE.awaitQuiescent(lockedOutIds);
+                    } catch (InterruptedException e) {
+                        throw Util.sneakyThrow(e);
                     }
-                    if (result instanceof EntryMeta) {
-                        EntryMeta metadata = (EntryMeta) result;
-                        IPersistentSet ids = metadata.getSecIds();
-                        if (metadata.isNoCache()) {
-                            if (delegate.asMap().remove(key, promise)
-                                    && promise.deliver(result, lastInvalidation(segment))) {
-                                return result;
-                            } else {
-                                promise.reject();
-                                if (secondaryIndex && ids.count() != 0) {
-                                    lockedOutIds = ids;
-                                }
-                                continue;
-                            }
+                    lockedOutIds = null;
+                }
+                cached = delegate.get(key, promiseFactory);
+            }
+            Object current = cached;
+            cached = null;
+            if (current instanceof SpecialPromise) {
+                SpecialPromise promise = (SpecialPromise) current;
+                if (promise.claimLoad()) {
+                    IndexedCacheEntry indexedEntry = null;
+                    try {
+                        if (promise.isInvalid()) {
+                            continue;
                         }
-                        if (secondaryIndex && ids.count() != 0) {
-                            CacheEntry entry = CacheEntry.fromResult(result, InvalidationClock.claimWriteEpoch());
-                            SecondaryIndex.INSTANCE.add(this, key, entry);
-                            indexedEntry = entry;
-                            if (promise.deliver(result, lastInvalidation(segment))
-                            && delegate.asMap().replace(key, promise, entry)) {
+                        // calculate value
+                        IFn f = segment.getF();
+                        Object result = f instanceof RestFn ? f.applyTo(args) : AFn.applyToHelper(f, args);
+                        if (retFn != null) {
+                            result = retFn.invoke(args, result);
+                        }
+                        if (result instanceof EntryMeta) {
+                            EntryMeta metadata = (EntryMeta) result;
+                            IPersistentSet ids = metadata.getSecIds();
+                            if (metadata.isNoCache()) {
+                                boolean delivered = promise.deliver(result, lastInvalidation(key));
+                                boolean removed = delegate.asMap().remove(key, promise);
+                                if (delivered && (removed || promise.canReturnAfterEviction(result, lastInvalidation(key)))) {
+                                    return result;
+                                } else {
+                                    if (secondaryIndex && metadata.hasSecIds()) {
+                                        promise.reject(ids);
+                                        lockedOutIds = ids;
+                                    } else {
+                                        promise.reject();
+                                    }
+                                    continue;
+                                }
+                            }
+                            if (secondaryIndex && metadata.hasSecIds()) {
+                                IndexedCacheEntry entry = new IndexedCacheEntry(key, metadata, InvalidationClock.claimWriteEpoch());
+                                indexedEntry = entry;
+                                SecondaryIndex.INSTANCE.add(this, entry);
+                                boolean delivered = promise.deliver(result, lastInvalidation(key));
+                                if (delivered && delegate.asMap().replace(key, promise, entry)) {
+                                    return entry;
+                                }
+                                SecondaryIndex.INSTANCE.removeKeys(this, entry);
                                 indexedEntry = null;
-                                return entry;
-                            } else {
-                                SecondaryIndex.INSTANCE.removeKeys(this, key, entry);
-                                indexedEntry = null;
+                                if (delivered && promise.canReturnAfterEviction(result, lastInvalidation(key))) {
+                                    return result;
+                                }
                                 delegate.asMap().remove(key, promise);
-                                promise.reject();
+                                promise.reject(ids);
                                 lockedOutIds = ids;
                                 continue;
                             }
                         }
-                    }
-                    // fall through for non-EntryMeta and EntryMeta that is not isNoCache and no Sec IDs
-                    CacheEntry entry = CacheEntry.fromResult(result, InvalidationClock.claimWriteEpoch());
-                    if (!promise.deliver(result, lastInvalidation(segment))) {
-                        delegate.asMap().remove(key, promise);
-                        promise.reject();
-                        continue;
-                    }
-                    if (!delegate.asMap().replace(key, promise, entry)) {
-                        promise.reject();
-                        continue;
-                    }
-                    return entryResult(entry);
-                } catch (Throwable t) {
-                    if (indexedEntry != null) {
-                        SecondaryIndex.INSTANCE.removeKeys(this, key, indexedEntry);
-                    }
-                    delegate.asMap().remove(key, promise);
-                    if (!promise.isInvalid()) {
-                        Throwable transformed = retExFn == null ? t : (Throwable) retExFn.invoke(args, t);
-                        Throwable delivered = transformed == null ? t : transformed;
-                        if (promise.deliverException(delivered)) {
-                            throw Util.sneakyThrow(delivered);
+                        // fall through for non-EntryMeta and EntryMeta that is not isNoCache and no Sec IDs
+                        CacheEntry entry = CacheEntry.fromResult(result, InvalidationClock.claimWriteEpoch());
+                        if (!promise.deliver(result, lastInvalidation(key))) {
+                            delegate.asMap().remove(key, promise);
+                            promise.reject();
+                            continue;
                         }
+                        // Policy eviction can remove a promise without invalidating its result.
+                        if (!delegate.asMap().replace(key, promise, entry)
+                                && !promise.canReturnAfterEviction(result, lastInvalidation(key))) {
+                            promise.reject();
+                            continue;
+                        }
+                        return entryResult(entry);
+                    } catch (Throwable t) {
+                        if (indexedEntry != null) {
+                            SecondaryIndex.INSTANCE.removeKeys(this, indexedEntry);
+                        }
+                        delegate.asMap().remove(key, promise);
+                        if (!promise.isInvalid()) {
+                            Throwable delivered;
+                            try {
+                                Throwable transformed = retExFn == null ? t : (Throwable) retExFn.invoke(args, t);
+                                delivered = transformed == null ? t : transformed;
+                            } catch (Throwable retExFailure) {
+                                promise.reject();
+                                throw Util.sneakyThrow(retExFailure);
+                            }
+                            if (promise.deliverException(delivered)) {
+                                throw Util.sneakyThrow(delivered);
+                            }
+                        }
+                    } finally {
+                        promise.releaseResult();
                     }
-                } finally {
-                    promise.releaseResult();
-                }
-            } else {
-                // join into ongoing load
-                if (cached instanceof SpecialPromise) {
-                    SpecialPromise sp = (SpecialPromise) cached;
-                    Object ret = sp.await(key);
+                } else {
+                    // join into ongoing load (or detect same-thread recursion)
+                    Object ret = promise.await(key);
                     if (ret != EntryMeta.absent) {
                         // if not invalidated, return the value
                         return ret;
                     }
-                } else {
-                    CacheEntry entry = (CacheEntry) cached;
-                    if (entry.getWriteEpoch() <= lastInvalidation(segment)) {
-                        delegate.asMap().remove(key, entry);
-                        continue;
-                    }
-                    if (lockedOut(entry.getSecIds())) {
-                        // Leave the entry in place: the lockout may still end without
-                        // invalidating. Wait it out and re-read rather than reloading blind.
-                        lockedOutIds = entry.getSecIds();
-                        continue;
-                    }
-                    return entryResult(entry);
+                    lockedOutIds = promise.getRejectedLockoutIds();
                 }
-                // else try to initiate load again
+            } else {
+                CacheEntry entry = (CacheEntry) current;
+                if (isInvalidated(key, entry)) {
+                    delegate.asMap().remove(key, entry);
+                    continue;
+                }
+                if (entry.hasSecIds() && lockedOut(entry.getSecIds())) {
+                    // Leave the entry in place: the lockout may still end without
+                    // invalidating. Wait it out and re-read rather than reloading blind.
+                    lockedOutIds = entry.getSecIds();
+                    continue;
+                }
+                return entryResult(entry);
             }
         } while (true);
     }
@@ -207,7 +274,7 @@ public class CaffeineCache_ implements ICache {
             return ((SpecialPromise) v).getNow();
         } else {
             CacheEntry entry = (CacheEntry) v;
-            if (entry.getWriteEpoch() <= lastInvalidation(segment)) {
+            if (isInvalidated(key, entry)) {
                 delegate.asMap().remove(key, entry);
                 return absent;
             }
@@ -220,14 +287,12 @@ public class CaffeineCache_ implements ICache {
 
     @Override
     public ICache invalidate(Segment segment) {
-        segment.invalidateAt(InvalidationClock.claimInvalidationEpoch());
+        Object id = segment.getId();
+        recordSegmentClear(id);
         final ConcurrentMap<CacheKey, Object> map = delegate.asMap();
         for (Map.Entry<CacheKey, Object> it : map.entrySet()) {
-            if (it.getKey().getId().equals(segment.getId())) {
-                Object v = it.getValue();
-                if (map.remove(it.getKey(), v) && v instanceof SpecialPromise) {
-                    ((SpecialPromise) v).invalidate();
-                }
+            if (Util.equiv(it.getKey().getId(), id)) {
+                invalidateObservedEntry(map, it.getKey(), it.getValue());
             }
         }
         return this;
@@ -235,24 +300,42 @@ public class CaffeineCache_ implements ICache {
 
     @Override
     public ICache invalidate(Segment segment, ISeq args) {
-        Object v = delegate.asMap().remove(keyFn.apply(segment, args));
-        if (v instanceof SpecialPromise) {
-            ((SpecialPromise) v).invalidate();
-        }
+        invalidateKey(keyFn.apply(segment, args));
         return this;
+    }
+
+    private void invalidateKey(CacheKey key) {
+        delegate.asMap().computeIfPresent(key, (ignored, value) -> {
+            if (value instanceof SpecialPromise) {
+                // Mark it before removal, so a failed publication cannot mistake a clear for eviction.
+                ((SpecialPromise) value).invalidate();
+            }
+            return null;
+        });
     }
 
     @Override
     public ICache invalidateAll() {
-        invalidateCacheAt(InvalidationClock.claimInvalidationEpoch());
+        recordCacheClear();
         final ConcurrentMap<CacheKey, Object> map = delegate.asMap();
         for (Map.Entry<CacheKey, Object> it : map.entrySet()) {
-            Object v = it.getValue();
-            if (map.remove(it.getKey(), v) && v instanceof SpecialPromise) {
-                ((SpecialPromise) v).invalidate();
-            }
+            invalidateObservedEntry(map, it.getKey(), it.getValue());
         }
         return this;
+    }
+
+    private static void invalidateObservedEntry(ConcurrentMap<CacheKey, Object> map, CacheKey key, Object observed) {
+        if (observed instanceof SpecialPromise) {
+            map.computeIfPresent(key, (ignored, current) -> {
+                if (current == observed) {
+                    ((SpecialPromise) observed).invalidate();
+                    return null;
+                }
+                return current;
+            });
+        } else {
+            map.remove(key, observed);
+        }
     }
 
     /**
@@ -282,12 +365,7 @@ public class CaffeineCache_ implements ICache {
         for (Object o : argsToVals) {
             MapEntry entry = (MapEntry) o;
             CacheKey key = keyFn.apply(segment, RT.seq(entry.getKey()));
-            Object val = entry.getValue();
-            if (val instanceof EntryMeta && ((EntryMeta) val).isNoCache()) {
-                delegate.invalidate(key);
-            } else {
-                putEntry(key, CacheEntry.fromResult(val, writeEpoch));
-            }
+            putEntry(key, entry.getValue(), writeEpoch);
             writeEpoch++;
         }
         return this;
@@ -334,28 +412,42 @@ public class CaffeineCache_ implements ICache {
         for (Map.Entry<?, ?> entry : map.entrySet()) {
             List<?> list = (List<?>) entry.getKey();
             CacheKey key = new CacheKey(list.get(0), list.get(1));
-            Object value = entry.getValue();
-            if (value instanceof EntryMeta && ((EntryMeta) value).isNoCache()) {
-                delegate.invalidate(key);
-            } else {
-                putEntry(key, CacheEntry.fromResult(value, writeEpoch));
-            }
+            putEntry(key, entry.getValue(), writeEpoch);
             writeEpoch++;
         }
     }
 
-    private void putEntry(CacheKey key, CacheEntry entry) {
-        if (!secondaryIndex || entry.getSecIds().count() == 0) {
-            delegate.put(key, entry);
-        } else {
-            memento.base.InvalidationTimeline.Operation operation = SecondaryIndex.INSTANCE.startOperation();
-            delegate.put(key, entry);
-            SecondaryIndex.INSTANCE.add(this, key, entry);
-            if (SecondaryIndex.INSTANCE.isInvalid(operation, entry)) {
-                SecondaryIndex.INSTANCE.removeKeys(this, key, entry);
-                delegate.asMap().remove(key, entry);
+    private void putEntry(CacheKey key, Object result, long writeEpoch) {
+        if (result instanceof EntryMeta) {
+            EntryMeta metadata = (EntryMeta) result;
+            if (metadata.isNoCache()) {
+                writeEntry(key, null);
+                return;
+            }
+            if (secondaryIndex && metadata.hasSecIds()) {
+                IndexedCacheEntry entry = new IndexedCacheEntry(key, metadata, writeEpoch);
+                InvalidationTimeline.Operation operation = SecondaryIndex.INSTANCE.startOperation();
+                writeEntry(key, entry);
+                SecondaryIndex.INSTANCE.add(this, entry);
+                if (SecondaryIndex.INSTANCE.isInvalid(operation, entry)) {
+                    SecondaryIndex.INSTANCE.removeKeys(this, entry);
+                    delegate.asMap().remove(key, entry);
+                }
+                return;
             }
         }
+        writeEntry(key, CacheEntry.fromResult(result, writeEpoch));
+    }
+
+    // Like Map.compute, a null entry removes the mapping.
+    private void writeEntry(CacheKey key, CacheEntry entry) {
+        delegate.asMap().compute(key, (ignored, current) -> {
+            if (current instanceof SpecialPromise) {
+                // This write replaces the load without interrupting the loader.
+                ((SpecialPromise) current).supersede();
+            }
+            return entry;
+        });
     }
 
     public static RemovalListener<CacheKey, Object> listener(IFn removalListener) {

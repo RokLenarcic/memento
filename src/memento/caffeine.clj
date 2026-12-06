@@ -8,12 +8,18 @@
            (memento.caffeine CaffeineCache_ SecondaryIndex SpecialPromise Expiry)))
 
 (defn create-expiry
-  "Assumes variable expiry is needed. So either ttl or fade is a function."
+  "Creates a Caffeine variable Expiry delegating to a memento.caffeine.Expiry instance,
+  falling back to cache-level ttl and fade defaults when nil is returned."
   ([ttl fade ^Expiry cache-expiry]
    (create-expiry {} ttl fade cache-expiry))
   ([conf ttl fade ^Expiry cache-expiry]
-   (let [read-default (some-> fade (Durations/nanos))
-         write-default (Durations/nanos (or ttl fade [Long/MAX_VALUE :ns]))]
+   (let [ttl-default (some-> ttl (Durations/nanos))
+         read-default (some-> fade (Durations/nanos))
+         write-default (cond
+                         (and ttl-default read-default) (Math/min (long ttl-default) (long read-default))
+                         ttl-default (long ttl-default)
+                         read-default (long read-default)
+                         :else Long/MAX_VALUE)]
      (reify com.github.benmanes.caffeine.cache.Expiry
        (expireAfterCreate [this k v current-time]
          (if (instance? SpecialPromise v)
@@ -22,18 +28,28 @@
        (expireAfterUpdate [this k v current-time current-duration]
          (if (instance? SpecialPromise v)
            Long/MAX_VALUE
-           (if-let [ret (.ttl cache-expiry conf (.getArgs ^CacheKey k) (b/unwrap-meta v))]
-             (Durations/nanos ret)
-             (if-let [ret (.fade cache-expiry conf (.getArgs ^CacheKey k) (b/unwrap-meta v))]
+           (let [args (.getArgs ^CacheKey k)
+                 val (b/unwrap-meta v)]
+             (if-let [ret (.ttl cache-expiry conf args val)]
                (Durations/nanos ret)
-               write-default))))
+               (if-let [ret (.fade cache-expiry conf args val)]
+                 (Durations/nanos ret)
+                 write-default)))))
        (expireAfterRead [this k v current-time current-duration]
          (if (instance? SpecialPromise v)
            current-duration
-           ;; if fade is not specified, keep current validity (probably set by ttl)
-           (if-let [ret (.fade cache-expiry conf (.getArgs ^CacheKey k) (b/unwrap-meta v))]
-             (Durations/nanos ret)
-             (or read-default current-duration))))))))
+           (let [args (.getArgs ^CacheKey k)
+                 val (b/unwrap-meta v)]
+             (if-let [ret (.fade cache-expiry conf args val)]
+               (Durations/nanos ret)
+               (if read-default
+                  (if (.ttl cache-expiry conf args val)
+                    ;; Entry has a custom TTL and no custom fade: do not extend past its TTL.
+                    (Math/min (long read-default) current-duration)
+                    ;; Variable expiry tracks one deadline per entry. Refreshing the default
+                    ;; fade can extend expiry past the original cache-level TTL.
+                    (long read-default))
+                 current-duration)))))))))
 
 (defn ^Caffeine conf->builder
   "Creates and configures common parameters on the builder."
@@ -57,7 +73,7 @@
     expiry (.expireAfter (create-expiry conf ttl fade expiry))
     (and (not expiry) ttl) (.expireAfterWrite (Durations/nanos ttl) TimeUnit/NANOSECONDS)
     (and (not expiry) fade) (.expireAfterAccess (Durations/nanos fade) TimeUnit/NANOSECONDS)
-    ticker (.ticker (proxy [Ticker] [] (read [] (ticker))))))
+    ticker (.ticker (reify Ticker (read [_] (long (ticker)))))))
 
 (defn assoc-imm-val!
   "If cached value is a completable future with immediately available value, assoc it to transient."

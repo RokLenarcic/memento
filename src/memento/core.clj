@@ -113,7 +113,7 @@
                          name-meta
                          conf-entries)
         conf-map (into {} (map (fn [[_ resolved local _]] [resolved local])) conf-entries)]
-    (when (mount/prim-hinted? name-meta)
+    (when (mount/prim-hinted? name-meta init)
       (throw (IllegalArgumentException.
                (str "defmemo " name-sym ": primitive type hints are not supported on memoized functions"))))
     `(let [~@bindings]
@@ -145,8 +145,8 @@
   (= cache base/no-cache))
 
 (defn memo-clear!
-  "Invalidate one entry (f with arglist) on memoized function f,
-   or invalidate all entries for memoized function. Returns f."
+  "Invalidate entries for memoized function f in its active cache.
+   With arguments, invalidate only the matching entry. Returns f."
   ([f]
    (when-let [^IMountPoint mp (mount/mount-point f)] (.invalidateAll mp))
    f)
@@ -178,11 +178,11 @@
   (get @mount/tags tag []))
 
 (defn caches-by-tag
-  "Returns a collection of distinct caches that are mounted with a tag"
+  "Returns a vector of distinct caches that are mounted with a tag."
   [tag]
   (let [m (IdentityHashMap.)]
     (run! #(.put m (mount/mounted-cache %) nil) (mounts-by-tag tag))
-    (.keySet m)))
+    (vec (.keySet m))))
 
 (defn fire-event!
   "Fire an event payload to the single cached function or all tagged functions, if tag
@@ -256,25 +256,25 @@
 (defn update-tag-caches!
   "For each memoized function with the specified tag, set the Cache used by the fn to (cache-fn current-cache).
 
-  Cache update function is ran on each
+  Cache update function is run on each
   memoized function (mount point), so if one cache is backing multiple functions, the cache update function is called
-  multiple times on it. If you want to run cache-fn one each Cache instance only once, I recommend wrapping it
+  multiple times on it. If you want to run cache-fn on each Cache instance only once, I recommend wrapping it
   in clojure.core/memoize.
 
   If caches are thread-bound to a different value with with-caches, then those
   bindings are modified instead of root bindings."
   [tag cache-fn]
-  (mount/alter-caches-mapping tag mount/update-existing cache-fn))
+  (mount/update-tag-caches! tag cache-fn))
 
 (defmacro with-caches
-  "Within the block, each memoized function with the specified tag has its cache update by cache-fn.
+  "Within the block, each memoized function with the specified tag has its cache updated by cache-fn.
 
-  The values are bound within the block as a thread local binding. Cache update function is ran on each
+  The values are bound within the block as a thread local binding. Cache update function is run on each
   memoized function (mount point), so if one cache is backing multiple functions, the cache update function is called
-  multiple timed on it. If you want to run cache-fn one each Cache instance only once, I recommend wrapping it
+  multiple times on it. If you want to run cache-fn on each Cache instance only once, I recommend wrapping it
   in clojure.core/memoize."
   [tag cache-fn & body]
-  `(binding [mount/*caches* (mount/update-existing mount/*caches* (get @mount/tags ~tag []) ~cache-fn)]
+  `(binding [mount/*caches* (mount/update-scoped-caches mount/*caches* ~tag ~cache-fn)]
      ~@body))
 
 (defn evt-cache-add
@@ -294,10 +294,10 @@
 (defn tiered
   "Creates a configuration for a tiered cache. Both parameters are either a conf map or a cache.
 
-  Entry is fetched from cache, delegating to upstream is not found. After the operation
+  Entry is fetched from cache, delegating to upstream if not found. After the operation
   the entry is in both caches.
 
-  Useful when upstream is a big cache that outside the JVM, but it's not that inexpensive, so you
+  Useful when upstream is a big cache that's outside the JVM, but it's not that inexpensive, so you
   want a local smaller cache in front of it.
 
   Invalidation operations also affect upstream. Other operations only affect local cache."
@@ -356,15 +356,13 @@
    (assert (= 2 (count bindings)))
    (let [form (bindings 0)
          cache-call (bindings 1)
-         _ (assert (list? cache-call))
+         _ (assert (seq? cache-call))
          f (first cache-call)
-         _ (assert (symbol? f))
          arg-forms (next cache-call)]
      `(if-let [^memento.mount.IMountPoint mnt# (mount/mount-point ~f)]
-        (let [^memento.mount.IMountPoint mnt# (if (instance? Cached mnt#) (.getMp ^memento.mount.Cached mnt#) mnt#)
-              cached# (.ifCached mnt# ~(when arg-forms `(list ~@arg-forms)))]
+        (let [cached# (.ifCached mnt# ~(when arg-forms `(list ~@arg-forms)))]
           (if (identical? cached# base/absent)
             ~else
             (let [~form cached#] ~then)))
-        (throw (ex-info (str "Function " ~(str f) " is not a cached function")
+        (throw (ex-info (str "Function " ~(pr-str f) " is not a cached function")
                         {:form '~cache-call}))))))

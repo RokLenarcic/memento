@@ -2,6 +2,7 @@
   (:require [memento.core :as m]
             [memento.base :as b]
             [memento.config :as mc]
+            [memento.multi :as multi]
             [clojure.test :refer :all])
   (:import (memento.base CacheKey EntryMeta ICache)))
 
@@ -211,3 +212,13 @@
             [:upstream :segment] [:local :segment]
             [:upstream :all] [:local :all]]
            @events))))
+
+(deftest multi-cache-accessors-test
+  (let [local (m/create inf-cache)
+        up (m/create inf-cache)]
+    (are [cfg] (let [mc-cache (m/create cfg)]
+                 (and (identical? local (multi/delegate mc-cache))
+                      (identical? up (multi/upstream mc-cache))))
+      (m/tiered local up)
+      (m/consulting local up)
+      (m/daisy local up))))

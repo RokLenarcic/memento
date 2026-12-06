@@ -64,7 +64,7 @@
   :memento.core/key-fn*)
 
 (def ret-fn
-  "Cache and function bind setting, a function that is ran to process the return of the function, before it's memoized,
+  "Cache and function bind setting, a function that is run to process the return of the function, before it's memoized,
    (fn [fn-args ret-value] transformed-value).
 
   It can provide some generic transformation facility, but more importantly, it can wrap specific return
@@ -167,6 +167,6 @@
   :memento.core/cache)
 
 (def ret-ex-fn
-  "Cache and function bind setting, a function that is ran to process the throwable thrown by the function,
+  "Cache and function bind setting, a function that is run to process the throwable thrown by the function,
    (fn [fn-args throwable] throwable)."
   :memento.core/ret-ex-fn)

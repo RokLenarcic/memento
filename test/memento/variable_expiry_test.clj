@@ -381,3 +381,79 @@
       (reset! call-count 0)
       (c :short)
       (is (= 1 @call-count)))))
+
+(deftest read-during-per-entry-ttl-does-not-extend-to-cache-fade-test
+  (testing "Reading an entry with a short per-entry TTL does not extend its expiry to a longer cache-level fade"
+    (let [[now conf] (with-ticker
+                       (assoc inf
+                              mc/fade [60 :s]
+                              mcc/expiry
+                              (reify Expiry
+                                (ttl [_ _ _k v] (when (= v :short) [1 :s]))
+                                (fade [_ _ _k _v] nil))))
+          c (m/memo identity conf)]
+      (c :short)
+      (c :default-fade)
+      (advance-ms! now 500)
+      (c :short)
+      (advance-ms! now 700)
+      (is (= {'(:default-fade) :default-fade} (m/as-map c))))))
+
+(deftest combined-default-ttl-and-fade-write-expiry-test
+  (testing "When both cache-level ttl and fade are configured with variable expiry, unread entries expire at min(ttl, fade)"
+    (let [[now conf] (with-ticker
+                       (assoc inf
+                              mc/ttl [10 :s]
+                              mc/fade [2 :s]
+                              mcc/expiry
+                              (reify Expiry
+                                (ttl [_ _ _k _v] nil)
+                                (fade [_ _ _k _v] nil))))
+          c (m/memo identity conf)]
+      (c :a)
+      (advance-ms! now 1500)
+      (is (= {'(:a) :a} (m/as-map c)))
+      (advance-ms! now 2100)
+      (is (= {} (m/as-map c))))))
+
+(deftest expiry-and-ret-ex-fn-both-throw-does-not-leak-value-to-joiner-test
+  (testing "When replace() throws from Expiry after deliver() and ret-ex-fn also throws, joiners retry instead of observing the uncached value"
+    (let [calls (atom 0)
+          expiry-boom (RuntimeException. "expiry failure")
+          ret-ex-boom (RuntimeException. "ret-ex failure")
+          started (promise)
+          release (promise)
+          in-expiry (promise)
+          release-expiry (promise)
+          cache (m/create
+                  (assoc inf
+                         mc/ret-ex-fn (fn [_ _] (throw ret-ex-boom))
+                         mcc/expiry
+                         (reify Expiry
+                           (ttl [_ _ _k v]
+                             (if (= v :first)
+                               (do (deliver in-expiry true)
+                                   @release-expiry
+                                   (throw expiry-boom))
+                               [10 :s]))
+                           (fade [_ _ _k _v] nil))))
+          c (m/bind (fn [_]
+                      (if (= 1 (swap! calls inc))
+                        (do (deliver started true)
+                            @release
+                            :first)
+                        :recovered))
+                    {}
+                    cache)
+          loader (future (try (c 1) (catch Throwable t t)))]
+      @started
+      (let [joiner (future (c 1))]
+        (Thread/sleep 50)
+        (deliver release true)
+        @in-expiry
+        (deliver release-expiry true)
+        (is (= {:loader-boom true :joiner :recovered :calls 2 :map {'(1) :recovered}}
+               {:loader-boom (identical? ret-ex-boom (deref loader 5000 :timeout))
+                :joiner (deref joiner 5000 :timeout)
+                :calls @calls
+                :map (m/as-map c)}))))))

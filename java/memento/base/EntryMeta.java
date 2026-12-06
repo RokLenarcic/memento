@@ -22,7 +22,7 @@ public class EntryMeta {
 
     public EntryMeta(Object v, IPersistentSet secIds) {
         this.v = v;
-        this.secIds = secIds == null ? PersistentHashSet.EMPTY : secIds;
+        this.secIds = (secIds == null || secIds.count() == 0) ? PersistentHashSet.EMPTY : secIds;
     }
 
     public Object getV() {
@@ -35,6 +35,10 @@ public class EntryMeta {
 
     public IPersistentSet getSecIds() {
         return secIds;
+    }
+
+    public boolean hasSecIds() {
+        return secIds != PersistentHashSet.EMPTY;
     }
 
     @Override
