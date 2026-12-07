@@ -1,7 +1,8 @@
 (ns memento.defmemo-test
   (:require [clojure.test :refer :all]
             [memento.core :as m]
-            [memento.config :as mc])
+            [memento.config :as mc]
+            [memento.mount :as mount])
   (:import (memento.mount Cached)))
 
 (def inf {mc/type mc/caffeine})
@@ -115,6 +116,20 @@
            '[(m/tags combined) (combined 0) (m/as-map combined)
              (m/tags separate) (do (separate 1) (m/as-map separate))
              (m/tags mixed) (-> ^memento.mount.Cached mixed .getMp .segment .getId)]))))
+
+(deftest shared-backend-conf-test
+  (let [custom-setting ::custom-shared-setting
+        cache (m/create inf)]
+    (derive custom-setting mount/shared-conf)
+    (is (= [{custom-setting :mount}
+            {mc/type mc/caffeine custom-setting :cache}]
+           (mount/meta-confs
+             {mc/type mc/caffeine
+              custom-setting :mount
+              mc/cache {mc/type mc/caffeine
+                        custom-setting :cache}})))
+    (is (= [{custom-setting :mount} cache]
+           (mount/meta-confs {custom-setting :mount mc/cache cache})))))
 
 (deftest defmemo-mount-id-test
   (are [extra-meta expected-id]

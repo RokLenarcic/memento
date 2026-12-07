@@ -13,18 +13,30 @@
 (def tags "Map tag to mount-point" (atom {}))
 (def ^:private cleaner (delay (Cleaner/create)))
 
+(def mount-conf
+  "Hierarchy parent for settings that belong to a function mount. Backend-specific
+  settings can derive from this keyword to be recognized as mount configuration."
+  ::conf)
+
+(def shared-conf
+  "Hierarchy parent for settings that can also appear in a nested `mc/cache` map
+  alongside root mount settings. Deriving a backend setting from this keyword also
+  makes it a mount setting."
+  ::shared-conf)
+
+(derive shared-conf mount-conf)
 (derive ::conf ::config/conf)
 (derive config/bind-mode ::conf)
-(derive config/key-fn ::conf)
-(derive config/ret-fn ::conf)
+(derive config/key-fn shared-conf)
+(derive config/ret-fn shared-conf)
 (derive config/seed ::conf)
 (derive config/tags ::conf)
 (derive config/evt-fn ::conf)
 (derive config/id ::conf)
 (derive config/key-fn* ::conf)
-(derive config/ret-ex-fn ::conf)
-(derive config/ttl ::conf)
-(derive config/fade ::conf)
+(derive config/ret-ex-fn shared-conf)
+(derive config/ttl shared-conf)
+(derive config/fade shared-conf)
 
 (defn assoc-cache-tags
   "Add Mount Point ref to tag index"
@@ -153,9 +165,6 @@
                (or (= ns-name "memento")
                     (.startsWith ns-name "memento.")))))))
 
-(def ^:private shared-conf-keys
-  #{config/key-fn config/ret-fn config/ret-ex-fn config/ttl config/fade})
-
 (defn meta-confs
   "Returns [mount-conf cache-conf] extracted from a metadata map (e.g. var meta).
 
@@ -189,7 +198,7 @@
           (map? explicit-cache)
           (let [mount-only-keys (when root-config?
                                   (filterv #(or (= % config/mount)
-                                                (and (isa? % ::conf) (not (shared-conf-keys %))))
+                                                (and (isa? % ::conf) (not (isa? % shared-conf))))
                                            (keys explicit-cache)))]
             (when (seq mount-only-keys)
               (throw (ex-info (str "Move mount-only settings from :memento.core/cache to the metadata root: "

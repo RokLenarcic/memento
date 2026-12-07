@@ -62,6 +62,20 @@ Keep settings at the metadata root by default. Use `mc/cache` in two cases:
 
 Root settings override matching keys in a `mc/cache` map. Mount-only settings (`mc/tags`, `mc/seed`, `mc/id`, `mc/evt-fn`, `mc/key-fn*`, `mc/bind-mode`) belong at the root.
 
+Backend authors can classify custom settings using the configuration hierarchy. Deriving a
+setting from `memento.mount/mount-conf` makes it a mount setting; deriving it from
+`memento.mount/shared-conf` also allows it inside `mc/cache` when root settings are present:
+
+```clojure
+(require '[memento.mount :as mount]
+         '[memento.redis :as redis])
+
+(derive redis/ttl-fn mount/shared-conf)
+```
+
+`shared-conf` classifies where the setting is accepted; it does not copy the setting into both
+the mount and cache configs.
+
 ### `memo`, `create`, and `bind`
 
 ```clojure

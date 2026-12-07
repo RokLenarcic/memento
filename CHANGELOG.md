@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 3.1.104
+
+- Added public `memento.mount/mount-conf` and `memento.mount/shared-conf` hierarchy
+  parents so cache backends can register their own configuration keys.
+
 ## 3.1.103
 
 - `defmemo` now defines the var with the memoized function in a single `def`, instead of
