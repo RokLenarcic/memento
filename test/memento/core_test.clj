@@ -373,6 +373,27 @@
               :hits [(x 4) (x 5) (y 6) (z :a) (w :c)]
               :calls @access-nums})))))
 
+(deftest nested-tag-scopes-restore-event-target-after-an-exception-test
+  (let [f (memo (fn [_] (throw (AssertionError. "Expected an event-seeded value")))
+                {mc/type mc/caffeine
+                 mc/tags [::batch-events ::request-events]
+                 mc/evt-fn (evt-cache-add :set #(hash-map [:key] %))})]
+    (fire-event! ::batch-events [:set :root])
+    (is (= [[:batch {[:key] :request} :batch :batch-updated {[:key] :batch-updated}]
+            :root {[:key] :root}]
+           [(with-caches ::batch-events (constantly (create inf))
+              (fire-event! ::batch-events [:set :batch])
+              (let [before (f :key)
+                    inner-entries (try
+                                    (with-caches ::request-events (constantly (create inf))
+                                      (fire-event! ::batch-events [:set :request])
+                                      (throw (ex-info "End the request" (as-map f))))
+                                    (catch clojure.lang.ExceptionInfo ex (ex-data ex)))
+                    restored (f :key)]
+                (fire-event! ::request-events [:set :batch-updated])
+                [before inner-entries restored (f :key) (as-map f)]))
+            (f :key) (as-map f)]))))
+
 (defmacro ^:private if-cached-from-seq [binding-sym fn-sym arg]
   `(m/if-cached [~binding-sym ~(cons fn-sym (list arg))] ~binding-sym ::none))
 

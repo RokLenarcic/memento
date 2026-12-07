@@ -7,6 +7,7 @@
             [memento.caffeine :refer :all]
             [memento.caffeine.config :as mcc])
   (:import (com.github.benmanes.caffeine.cache RemovalCause)
+           (java.lang.ref Reference)
            (java.util AbstractMap ArrayList HashSet)
            (java.util.concurrent Executor)
            (memento.base CacheKey Durations Segment)
@@ -194,6 +195,38 @@
             (deliver release-write true)
             (deliver release-load true)))))))
 
+(deftest failed-manual-write-leaves-in-flight-load-intact-test
+  (doseq [operation [:memo-add :load-data]]
+    (testing (name operation)
+      (let [started (promise)
+            release (promise)
+            calls (atom 0)
+            failure (ex-info "Weigher rejected manual value" {})
+            f (m/memo (fn [_]
+                        (when (= 1 (swap! calls inc))
+                          (deliver started true)
+                          @release)
+                        :computed)
+                      {mc/type mc/caffeine mc/id ::failed-write mcc/weight< 10
+                       mcc/kv-weight (fn [_ _ value]
+                                       (if (= value :manual) (throw failure) 1))})
+            cache (m/active-cache f)
+            loader (future (f 1))]
+        (try
+          (is (true? (deref started 5000 :timeout)))
+          (is (identical? failure
+                          (try
+                            (case operation
+                              :memo-add (m/memo-add! f {[1] (m/with-sec-id :manual ::failed-write-id)})
+                              :load-data (load-data cache {[::failed-write [1] #{::failed-write-id}] :manual}))
+                            (catch clojure.lang.ExceptionInfo e e))))
+          (m/memo-clear-sec-id! ::failed-write-id)
+          (deliver release true)
+          (is (= [:computed {[1] :computed} 1]
+                 [(deref loader 5000 :timeout) (m/as-map f) @calls]))
+          (finally
+            (deliver release true)))))))
+
 (deftest data-loading-unloading
   (testing "Serializes"
     (let [c (m/memo identity {mc/type mc/caffeine mc/id "A"})]
@@ -340,6 +373,34 @@
         (finally
           (deliver release true))))))
 
+(deftest secondary-clear-filters-only-matching-entries-in-a-manual-batch-test
+  (let [started (promise)
+        release (promise)
+        f (m/memo identity {mc/type mc/caffeine
+                            mc/key-fn (fn [args]
+                                        (when (= args [:paused])
+                                          (deliver started true)
+                                          @release)
+                                        args)})
+        tagged #(m/with-sec-id % ::batch-invalidation)]
+    (m/memo-add! f {[:preserved] :original})
+    (let [writer (future
+                   (m/memo-add! f (array-map [:before] (tagged :before)
+                                            [:paused] (tagged :stale)
+                                            [:preserved] (tagged :stale-replacement)
+                                            [:unrelated] :unrelated)))]
+      (try
+        (is (true? (deref started 5000 :timeout)))
+        (is (= {[:before] :before [:preserved] :original} (m/as-map f)))
+        (m/memo-clear-sec-id! ::batch-invalidation)
+        (deliver release true)
+        (is (identical? f (deref writer 5000 :timeout)))
+        (is (= {[:preserved] :original [:unrelated] :unrelated} (m/as-map f)))
+        (m/memo-add! f {[:paused] (tagged :fresh)})
+        (is (= :fresh (m/if-cached [value (f :paused)] value :missing)))
+        (finally
+          (deliver release true))))))
+
 (deftest secondary-invalidation-waits-for-an-unpublished-manual-write-test
   (let [started (promise)
         release (promise)
@@ -449,6 +510,52 @@
                [pending (deref loader 5000 :timeout) (inspect)])))
       (finally
         (deliver release true)))))
+
+(deftest inspection-skips-a-load-during-publication-test
+  (let [publishing (promise)
+        release (promise)
+        expiry (reify Expiry
+                 (ttl [_ _ _ _]
+                   (deliver publishing true)
+                   @release
+                   nil)
+                 (fade [_ _ _ _] nil))
+        f (m/memo (fn [_] (m/with-sec-id false ::publishing-entry))
+                  {mc/type mc/caffeine mc/id ::publishing-entry mcc/expiry expiry})
+        cache (m/active-cache f)
+        inspect #(vector (m/as-map f) (to-data cache)
+                         (m/if-cached [value (f 1)] value :missing))
+        loader (future (f 1))]
+    (try
+      (is (true? (deref publishing 5000 :timeout)))
+      (is (= [{} {} :missing] (deref (future (inspect)) 5000 :timeout)))
+      (deliver release true)
+      (is (= [false [{[1] false} {[::publishing-entry [1] #{::publishing-entry}] false} false]]
+             [(deref loader 5000 :timeout) (inspect)]))
+      (finally
+        (deliver release true)))))
+
+(deftest stale-secondary-index-does-not-refresh-replacement-expiry-test
+  (let [now (atom 0)
+        expiry (reify Expiry
+                 (ttl [_ _ _ _] [10 :ms])
+                 (fade [_ _ _ _] nil))
+        f (m/memo (fn [_] (m/with-sec-id :old ::stale-expiry))
+                  {mc/type mc/caffeine mc/id ::stale-expiry
+                   mcc/expiry expiry mcc/ticker #(deref now)})
+        ^CaffeineCache_ cache (m/active-cache f)]
+    (f 1)
+    (let [old-entry (.get (.rawMap cache) (CacheKey. ::stale-expiry [1]))]
+      (try
+        (m/memo-add! f {[1] :replacement})
+        (reset! now 8000000)
+        (m/memo-clear-sec-id! ::stale-expiry)
+        (is (= [{[1] :replacement} {}]
+               [(m/as-map f)
+                (do (reset! now 11000000) (m/as-map f))]))
+        (finally
+          ;; The index holds the old entry weakly; keep it live through the clear.
+          (Reference/reachabilityFence old-entry))))))
 
 (deftest durations-validation-test
   (are [expected input] (= expected (Durations/nanos input))

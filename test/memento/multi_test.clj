@@ -36,6 +36,35 @@
     m/tiered     {[0] 1 [1] 2 [2] 3} {[0] 1 [1] 2} 2 2
     m/consulting {[0] 1 [1] 2 [2] 3} {}            2 0))
 
+(deftest multi-cache-probe-preserves-falsey-hits-without-promoting-test
+  (are [strategy promotes?]
+    (let [local (m/create inf-cache)
+          upstream (m/create inf-cache)
+          mount-conf {mc/id ::probe}
+          f (m/memo (fn [& args] (throw (ex-info "Unexpected load" {:args args})))
+                    mount-conf (strategy local upstream))
+          upstream-fn (m/bind identity mount-conf upstream)
+          local-entries {[:local-nil] nil [:local-false] false}
+          upstream-only {[:upstream-nil] nil [:upstream-false] false}
+          upstream-entries (assoc upstream-only [:local-nil] :shadowed [:local-false] :shadowed)
+          keys-to-read [:local-nil :local-false :upstream-nil :upstream-false]
+          probe (fn [key] (m/if-cached [value (f key)] value :missing))]
+      (m/memo-add! f local-entries)
+      (m/memo-add! upstream-fn upstream-entries)
+      (= [[nil false nil false :missing]
+          local-entries
+          [nil false nil false]
+          (if promotes? (merge local-entries upstream-only) local-entries)
+          upstream-entries]
+         [(mapv probe (conj keys-to-read :unknown))
+          (as-map local)
+          (mapv f keys-to-read)
+          (as-map local)
+          (as-map upstream)]))
+    m/tiered     true
+    m/consulting true
+    m/daisy      false))
+
 (deftest multi-cache-metadata-propagation-test
   (testing "tiered cache respects do-not-cache in both local and upstream caches"
     (let [calls (atom 0)

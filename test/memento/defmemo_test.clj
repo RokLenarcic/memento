@@ -140,6 +140,22 @@
               '(defn g [n] (f n))
               '[(g 5) (g 6) (g 6) @calls (m/memoized? f)])))))
 
+(deftest defmemo-installs-only-the-memoized-var-root-test
+  (is (= [[[:previous true :seeded]] :seeded 0]
+         (eval-in-temp-ns
+           {}
+           '(def calls (atom 0))
+           '(def changes (atom []))
+           '(def previous (constantly :previous))
+           '(def f previous)
+           '(add-watch #'f ::root-change
+                       (fn [_ _ old-root new-root]
+                         (swap! changes conj [(old-root :key) (m/memoized? new-root) (new-root :key)])))
+           '(m/defmemo f {mc/type mc/caffeine mc/seed {[:key] :seeded}} [key]
+              (swap! calls inc)
+              :computed)
+           '[@changes (f :key) @calls]))))
+
 (deftest defmemo-names-stack-frames-test
   (let [frame (eval-in-temp-ns
                 {}

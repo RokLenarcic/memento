@@ -277,6 +277,25 @@
       (is (= :plain (deref (future (f 1)) 5000 :timeout)))
       (finish! true))))
 
+(deftest entry-with-multiple-secondary-ids-waits-for-both-lockouts-test
+  (let [calls (atom 0)
+        f (m/memo #(-> (swap! calls inc)
+                       (m/with-sec-id ::first-lockout)
+                       (m/with-sec-id ::remaining-lockout))
+                  inf)]
+    (f)
+    (let [finish! (m/start-invalidation! ::remaining-lockout)
+          reader (try
+                   (let [reader (m/with-invalidation [::first-lockout]
+                                  (let [[thread reader] (call-in-background f)]
+                                    (is (await-lockout thread))
+                                    reader))]
+                     (is (= [:waiting {} 1]
+                            [(deref reader 100 :waiting) (m/as-map f) @calls]))
+                     reader)
+                   (finally (finish! false)))]
+      (is (= [2 {nil 2} 2] [(deref reader 5000 :timeout) (m/as-map f) @calls])))))
+
 (deftest with-invalidation-test
   (let [cache (m/create inf)
         f (m/bind (fn [value] (m/with-sec-id value [:with-invalidation value])) {} cache)]
@@ -298,13 +317,23 @@
                 {:pre [false]}
                 :updated)
               (m/as-map f)]))))
-  (testing "cleanup throwing the same exception preserves the original exception"
-    (let [failure (ex-info "write failed" {})]
-      (with-redefs [b/start-secondary-invalidation-all! (fn [_] (fn [_] (throw failure)))]
-        (is (identical? failure
-                        (try
-                          (m/with-invalidation [::same-failure] (throw failure))
-                          (catch Throwable t t))))))))
+  (testing "body failure remains primary when aborting the lockout also fails"
+    (are [same-failure?]
+      (let [failure (ex-info "write failed" {})
+            cleanup (if same-failure? failure (ex-info "abort failed" {}))
+            completions (atom [])]
+        (with-redefs [b/start-secondary-invalidation-all!
+                      (fn [ids]
+                        (fn [invalidate?]
+                          (swap! completions conj [ids invalidate?])
+                          (throw cleanup)))]
+          (let [caught (try
+                         (m/with-invalidation [::cleanup] (throw failure))
+                         (catch Throwable t t))]
+            (= [true (if same-failure? [] [cleanup]) [[[::cleanup] false]]]
+               [(identical? failure caught) (vec (.getSuppressed ^Throwable caught)) @completions]))))
+      true
+      false)))
 
 (deftest secondary-invalidation-dispatch-test
   (let [events (atom [])
@@ -618,27 +647,30 @@
              {:result (c) :map (m/as-map c)})))))
 
 (deftest joiner-sees-retried-value-after-invalidate-during-load-test
-  (testing "joiner blocked on a load that gets invalidated mid-compute re-loops and observes the retried load's value"
-    (let [calls (atom 0)
-          started (promise)
-          release (promise)
-          c (m/memo (fn []
-                      (let [n (swap! calls inc)]
-                        (when (= n 1)
-                          (deliver started true)
-                          @release)
-                        n))
-                    inf)
-          loader (future (c))]
-      (try
-        (is (true? (deref started 5000 :timeout)))
-        (let [[thread joiner] (call-in-background c)]
-          (is (await-load thread))
-          (m/memo-clear! c)
-          (deliver release true)
-          (is (= {:loader 2 :joiner 2 :map {nil 2} :calls 2}
-                 {:loader (deref loader 5000 :timeout)
-                  :joiner (deref joiner 5000 :timeout)
-                  :map (m/as-map c)
-                  :calls @calls})))
-        (finally (deliver release true))))))
+  (doseq [[scope clear!] [["key" #(m/memo-clear! % :key)]
+                          ["segment" m/memo-clear!]
+                          ["cache" #(m/memo-clear-cache! (m/active-cache %))]]]
+    (testing (str scope " clear makes both the loader and joiner observe the retried value")
+      (let [calls (atom 0)
+            started (promise)
+            release (promise)
+            c (m/memo (fn [_]
+                        (let [n (swap! calls inc)]
+                          (when (= n 1)
+                            (deliver started true)
+                            @release)
+                          n))
+                      inf)
+            loader (future (c :key))]
+        (try
+          (is (true? (deref started 5000 :timeout)))
+          (let [[thread joiner] (call-in-background #(c :key))]
+            (is (await-load thread))
+            (clear! c)
+            (deliver release true)
+            (is (= {:loader 2 :joiner 2 :map {[:key] 2} :calls 2}
+                   {:loader (deref loader 5000 :timeout)
+                    :joiner (deref joiner 5000 :timeout)
+                    :map (m/as-map c)
+                    :calls @calls})))
+          (finally (deliver release true)))))))
