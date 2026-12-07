@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 3.1.103
+
 - `defmemo` now defines the var with the memoized function in a single `def`, instead of
   defining the plain function and then rebinding the var root with `alter-var-root`.
   Memento config forms are evaluated once and the evaluated values are stored in var meta.
