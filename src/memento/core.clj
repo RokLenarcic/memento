@@ -63,8 +63,9 @@
 
   If no configuration is provided, meta of the fn or var is examined.
   Memento config keys (memento.config/*, memento.caffeine.config/*, etc.) at the root of meta
-  are split into mount and cache settings; an optional :memento.core/cache key may supply an
-  ICache instance or a cache-only config map."
+   are split into mount and cache settings; an optional :memento.core/cache key may supply an
+   ICache instance or a cache-only config map. With no root settings, the legacy nested
+   configuration is also supported. See memento.config/cache and memento.config/mount."
   ([fn-or-var]
    (let [[mount-conf cache-conf] (mount/meta-confs (meta fn-or-var))]
      (memo fn-or-var mount-conf cache-conf)))
@@ -91,8 +92,9 @@
   Place Memento configuration keys directly in the function metadata map (e.g.
   {mc/type mc/caffeine mc/ttl [5 :m] mc/tags [:request]}). An optional mc/cache
   (:memento.core/cache) key may be used to pass an existing ICache instance or a
-  cache-only configuration map. Config forms are evaluated once, stored in var
-  meta, and used for caching.
+   cache-only configuration map when using root settings. Legacy nested settings
+   still work as in 1-arg memo. Config forms are evaluated once, stored in var
+   meta, and used for caching.
 
   Primitive type hints (long, double) are not supported."
   {:arglists '([name doc-string? attr-map? [params*] prepost-map? body]
@@ -252,7 +254,8 @@
                        (try
                          (finish# false)
                          (catch Throwable cleanup#
-                           (.addSuppressed t# cleanup#)))
+                           (when-not (identical? t# cleanup#)
+                             (.addSuppressed t# cleanup#))))
                        (throw t#)))]
        (finish# true)
        result#)))
@@ -358,17 +361,16 @@
   ([bindings then]
    `(if-cached ~bindings ~then nil))
   ([bindings then else]
-   (assert (vector? bindings))
-   (assert (= 2 (count bindings)))
-   (let [form (bindings 0)
-         cache-call (bindings 1)
-         _ (assert (seq? cache-call))
-         f (first cache-call)
-         arg-forms (next cache-call)]
-     `(if-let [^memento.mount.IMountPoint mnt# (mount/mount-point ~f)]
-        (let [cached# (.ifCached mnt# ~(when arg-forms `(list ~@arg-forms)))]
-          (if (identical? cached# base/absent)
-            ~else
-            (let [~form cached#] ~then)))
-        (throw (ex-info (str "Function " ~(pr-str f) " is not a cached function")
-                        {:form '~cache-call}))))))
+   (when-not (and (vector? bindings) (= 2 (count bindings)))
+     (throw (IllegalArgumentException. "if-cached requires a binding vector with exactly two forms")))
+   (let [[form cache-call] bindings]
+     (when-not (and (seq? cache-call) (seq cache-call))
+       (throw (IllegalArgumentException. "if-cached requires a function call as the second binding form")))
+     (let [[f & arg-forms] cache-call]
+       `(if-let [^memento.mount.IMountPoint mnt# (mount/mount-point ~f)]
+          (let [cached# (.ifCached mnt# ~(when arg-forms `(list ~@arg-forms)))]
+            (if (identical? cached# base/absent)
+              ~else
+              (let [~form cached#] ~then)))
+          (throw (ex-info (str "Function " ~(pr-str f) " is not a cached function")
+                          {:form '~cache-call})))))))

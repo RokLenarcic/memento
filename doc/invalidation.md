@@ -56,6 +56,18 @@ If multiple functions share a cache, clear all entries at once:
 (m/memo-clear-cache! shared-cache)
 ```
 
+### Clear Results After Changing a Multimethod
+
+Adding, redefining, or removing methods on a memoized multimethod does not automatically clear
+its cached results. Changes to the dispatch hierarchy (such as `derive` or `underive`) or to
+method preferences (`prefer-method`) can change which method a cache miss selects. A cache hit
+can still return the old result, even if that method has been removed, until the entry is
+evicted, expires, or is explicitly cleared.
+
+Call `(m/memo-clear! my-multimethod)` after changing dispatch or methods to clear its entries in
+the active cache. With scoped caching, each cache that holds affected entries needs to be
+cleared separately if it will still be used.
+
 ## Secondary-Index Invalidation
 
 The real power of Memento is invalidating related data across multiple functions with a single call. A secondary index maps arbitrary secondary IDs to cache entries. Secondary IDs are independent of mount tags: mount tags only select functions for scoped caching and event broadcast.
@@ -299,9 +311,10 @@ You can pre-populate or manually update cache entries:
 ```
 
 In Caffeine, `memo-add!` and `memento.caffeine/load-data` replace the mapping for each key when the
-write reaches it. A manual value takes precedence over an in-flight or already cached load, even
-if the load started after the manual batch. Segment and whole-cache clears still reject older
-batches, and entries with secondary IDs still honor matching invalidation windows.
+write reaches it. The manual value takes precedence in the cache, even if the load started after
+the manual batch. If an in-flight load finishes while being replaced, the loader and callers
+already waiting on it may still receive its computed value. Segment and whole-cache clears still
+reject older batches, and entries with secondary IDs still honor matching invalidation windows.
 
 This is useful for:
 - Pre-warming caches on startup
@@ -398,7 +411,19 @@ If multiple threads request the same uncached key while its load is in the cache
 
 ### Invalidation During Load
 
-If a key is invalidated while being loaded, the load is retried to ensure fresh data. The loading thread is interrupted when an invalidation finds its `SpecialPromise` through an existing index entry; first loads with result-derived secondary IDs are instead detected by timeline validation when they complete. A load that is rejected because its secondary IDs are still locked out waits for the lockout to end before retrying, so a long invalidation window costs one computation rather than a retry storm. There is a narrow boundary after a completed load is published: an invalidation may remove the published cache entry while the loader or callers already waiting on that load still return its computed value. Subsequent calls miss and load fresh data.
+In Caffeine-backed caches, clearing a key, segment, or the whole cache can interrupt a loader
+whose in-flight load is still in the cache. Segment and whole-cache clears also reject older
+results when the in-flight load has already been evicted.
+
+In a cache with secondary-ID indexing, a secondary-ID invalidation can interrupt a loader
+during publication, once the load has registered its result's IDs and the index points to that
+same load. A stale index pointer cannot interrupt a newer load. Once the result's IDs are known,
+the cache checks the invalidation timeline and retries if a matching invalidation overlapped the
+load. If the IDs are still locked out, the retry waits for the lockout to end.
+
+There is a narrow boundary after publication: an invalidation may remove the published cache
+entry while the loader or callers already waiting on that load still return its computed value.
+Subsequent calls miss and load fresh data.
 
 ### The Call Tree Problem
 

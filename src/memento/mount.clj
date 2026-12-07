@@ -41,11 +41,11 @@
 (defrecord UntaggedMountPoint [^ICache cache ^Segment segment evt-handler]
   IMountPoint
   (asMap [this] (.asMap cache segment))
-  (cached [this args] (EntryMeta/unwrap (.cached cache segment args)))
-  (ifCached [this args] (EntryMeta/unwrap (.ifCached cache segment args)))
+  (cached [this args] (EntryMeta/unwrap (.cached cache segment (seq args))))
+  (ifCached [this args] (EntryMeta/unwrap (.ifCached cache segment (seq args))))
   (getTags [this] [])
   (handleEvent [this evt] (evt-handler this evt))
-  (invalidate [this args] (.invalidate cache segment args))
+  (invalidate [this args] (.invalidate cache segment (seq args)))
   (invalidateAll [this] (.invalidate cache segment))
   (mountedCache [this] cache)
   (addEntries [this args-to-vals] (.addEntries cache segment args-to-vals))
@@ -58,11 +58,11 @@
       (get overrides this @root-cache-atom)
       @root-cache-atom))
   (asMap [this] (.asMap ^ICache (.mountedCache this) segment))
-  (cached [this args] (EntryMeta/unwrap (.cached ^ICache (.mountedCache this) segment args)))
-  (ifCached [this args] (EntryMeta/unwrap (.ifCached ^ICache (.mountedCache this) segment args)))
+  (cached [this args] (EntryMeta/unwrap (.cached ^ICache (.mountedCache this) segment (seq args))))
+  (ifCached [this args] (EntryMeta/unwrap (.ifCached ^ICache (.mountedCache this) segment (seq args))))
   (getTags [this] tags)
   (handleEvent [this evt] (evt-handler this evt))
-  (invalidate [this args] (.invalidate ^ICache (.mountedCache this) segment args))
+  (invalidate [this args] (.invalidate ^ICache (.mountedCache this) segment (seq args)))
   (invalidateAll [this] (.invalidate ^ICache (.mountedCache this) segment))
   (addEntries [this args-to-vals]
     (.addEntries ^ICache (.mountedCache this) segment args-to-vals))
@@ -162,42 +162,55 @@
         (and (keyword? k)
              (when-let [ns-name (namespace k)]
                (or (= ns-name "memento")
-                   (.startsWith ns-name "memento.")))))))
+                    (.startsWith ns-name "memento.")))))))
+
+(def ^:private shared-conf-keys
+  #{config/key-fn config/ret-fn config/ret-ex-fn config/ttl config/fade})
 
 (defn meta-confs
   "Returns [mount-conf cache-conf] extracted from a metadata map (e.g. var meta).
 
-  Memento config keys at the root are split via split-conf (shared keys like
-  key-fn, ret-fn, ret-ex-fn go to mount-conf; ttl/fade go to both). Non-Memento
-  metadata keys are ignored.
-
-  If :memento.core/cache is present, its value must be either an ICache instance
-  or a cache-configuration map whose entries all go directly into cache-conf."
+  Root Memento settings override the corresponding settings in the deprecated
+  :memento.core/mount and in :memento.core/cache. A cache map is split into
+  mount and cache settings only in the legacy form without root settings or
+  an explicit mount."
   [m]
-  (let [conf (reduce-kv (fn [acc k v]
-                          (if (config-key? k) (assoc acc k v) acc))
-                        {}
-                        m)
-        has-cache? (contains? conf config/cache)
-        explicit-cache (config/cache conf)
-        [root-mount root-cache] (split-conf (dissoc conf config/cache))]
-    (cond
-      (not has-cache?)
-      [(or root-mount {}) (or root-cache {})]
+  (let [root-conf (into {} (filter (comp config-key? key)) (dissoc m config/cache config/mount))
+        root-config? (not (empty? root-conf))
+        explicit-mount (config/mount m)
+        explicit-cache (config/cache m)
+        cache-instance? (instance? ICache explicit-cache)]
+    (if (and (not root-config?) (not explicit-mount) (not cache-instance?))
+      (let [[mount-conf cache-conf] (split-conf explicit-cache)]
+        [(reify-mount-conf mount-conf) (or cache-conf {})])
+      (let [[root-mount root-cache] (split-conf root-conf)
+            mount-conf (merge (reify-mount-conf (or explicit-mount {})) root-mount)]
+        (cond
+          (or (not (contains? m config/cache))
+              (and (not root-config?) (nil? explicit-cache)))
+          [mount-conf (or root-cache {})]
 
-      (instance? ICache explicit-cache)
-      (let [cache-only-keys (dissoc root-cache config/ttl config/fade)]
-        (when (seq cache-only-keys)
-          (throw (ex-info "Cannot combine an ICache instance in :memento.core/cache with cache configuration keys at metadata root"
-                          {:cache-keys (keys cache-only-keys)})))
-        [(or root-mount {}) explicit-cache])
+          cache-instance?
+          (let [cache-only-keys (dissoc root-cache config/ttl config/fade)]
+            (when (seq cache-only-keys)
+              (throw (ex-info "Cannot combine an ICache instance in :memento.core/cache with cache configuration keys at metadata root"
+                              {:cache-keys (keys cache-only-keys)})))
+            [mount-conf explicit-cache])
 
-      (map? explicit-cache)
-      [(or root-mount {}) (merge explicit-cache root-cache)]
+          (map? explicit-cache)
+          (let [mount-only-keys (when root-config?
+                                  (filterv #(or (= % config/mount)
+                                                (and (isa? % ::conf) (not (shared-conf-keys %))))
+                                           (keys explicit-cache)))]
+            (when (seq mount-only-keys)
+              (throw (ex-info (str "Move mount-only settings from :memento.core/cache to the metadata root: "
+                                   (pr-str mount-only-keys))
+                              {:mount-keys mount-only-keys})))
+            [mount-conf (merge explicit-cache root-cache)])
 
-      :else
-      (throw (ex-info ":memento.core/cache must be an ICache instance or a cache configuration map"
-                      {:value explicit-cache})))))
+          :else
+          (throw (ex-info ":memento.core/cache must be an ICache instance or a cache configuration map"
+                          {:value explicit-cache})))))))
 
 (def prim-tags "Type hints that produce primitive invoke interfaces." '#{long double})
 

@@ -94,6 +94,28 @@
       '(memento.core/defmemo ^long f [x] x)
       '(memento.core/defmemo f {:arglists '([x])} [^long x] x))))
 
+(deftest defmemo-legacy-metadata-test
+  (is (= [[:combined] :seeded {[1] :seeded}
+          [:separate] {[2] :loaded}
+          [:root] :nested-id]
+         (eval-in-temp-ns
+           {}
+           '(m/defmemo combined
+              {mc/cache {mc/type mc/caffeine mc/tags [:combined]
+                         mc/seed {[0] :seeded} mc/key-fn #(mapv inc %)}}
+              [x] :loaded)
+           '(m/defmemo separate
+              {mc/cache {mc/type mc/caffeine mc/key-fn #(mapv inc %)}
+               mc/mount [:separate]}
+              [x] :loaded)
+           '(m/defmemo mixed
+              {mc/type mc/caffeine :memento.core/mount {mc/id :nested-id mc/tags [:legacy]}
+               mc/tags [:root]}
+              [x] x)
+           '[(m/tags combined) (combined 0) (m/as-map combined)
+             (m/tags separate) (do (separate 1) (m/as-map separate))
+             (m/tags mixed) (-> ^memento.mount.Cached mixed .getMp .segment .getId)]))))
+
 (deftest defmemo-mount-id-test
   (are [extra-meta expected-id]
     (let [[var-name id] (eval-in-temp-ns

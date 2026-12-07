@@ -391,18 +391,8 @@ public class CaffeineCache_ implements ICache {
                                                 long epoch) {
         if (observed instanceof SpecialPromise) {
             SpecialPromise promise = (SpecialPromise) observed;
-            if (promise.getEpoch() <= epoch) {
-                try {
-                    map.computeIfPresent(key, (ignored, current) -> {
-                        if (current != promise) {
-                            throw KeepMapping.INSTANCE;
-                        }
-                        promise.invalidate();
-                        return null;
-                    });
-                } catch (KeepMapping ignored) {
-                    // The observed promise was already replaced.
-                }
+            if (promise.getEpoch() <= epoch && map.remove(key, promise)) {
+                promise.invalidate();
             }
         } else if (((CacheEntry) observed).getWriteEpoch() <= epoch) {
             map.remove(key, observed);
@@ -499,18 +489,41 @@ public class CaffeineCache_ implements ICache {
         if (count == 0) {
             return;
         }
+        // Start tracking before validation so clears can still reject an overlapping import.
         InvalidationTimeline.Operation operation = secondaryIndex ? SecondaryIndex.INSTANCE.startOperation() : null;
         long writeEpoch = InvalidationClock.reserveWriteEpochs(count);
+        List<Map.Entry<CacheKey, Object>> entries = new ArrayList<>(count);
         for (Map.Entry<?, ?> entry : map.entrySet()) {
-            List<?> list = (List<?>) entry.getKey();
-            CacheKey key = new CacheKey(list.get(0), list.get(1));
-            Object value = entry.getValue();
-            if (list.size() == 3) {
-                value = EntryMeta.of(value, false, (IPersistentSet) list.get(2));
+            Object rawKey = entry.getKey();
+            if (!(rawKey instanceof List)) {
+                throw new IllegalArgumentException("load-data keys must be lists of two or three elements");
             }
-            putEntry(key, value, writeEpoch, operation);
+            List<?> keyParts = (List<?>) rawKey;
+            int keySize = keyParts.size();
+            if (keySize != 2 && keySize != 3) {
+                throw new IllegalArgumentException("load-data keys must have two or three elements, got " + keySize);
+            }
+            Object value = entry.getValue();
+            if (keySize == 3) {
+                value = EntryMeta.of(value, false, importSecondaryIds(keyParts.get(2)));
+            }
+            CacheKey key = new CacheKey(keyParts.get(0), keyParts.get(1));
+            entries.add(new AbstractMap.SimpleImmutableEntry<>(key, value));
+        }
+        for (Map.Entry<CacheKey, Object> entry : entries) {
+            putEntry(entry.getKey(), entry.getValue(), writeEpoch, operation);
             writeEpoch++;
         }
+    }
+
+    private static IPersistentSet importSecondaryIds(Object ids) {
+        if (ids instanceof IPersistentSet) {
+            return (IPersistentSet) ids;
+        }
+        if (ids instanceof Set) {
+            return PersistentHashSet.create(RT.seq(ids));
+        }
+        throw new IllegalArgumentException("load-data secondary IDs must be a Clojure or Java set");
     }
 
     private void putEntry(CacheKey key, Object result, long writeEpoch, InvalidationTimeline.Operation operation) {
@@ -543,7 +556,7 @@ public class CaffeineCache_ implements ICache {
             // Expiry and weigher callbacks run after compute's remapping function and may fail.
             // Only suppress the load's result after the mapping has actually been changed.
             if (replaced[0] != null) {
-                replaced[0].supersede();
+                replaced[0].reject();
             }
             installed = entry == null || !discardIfCleared(key, entry, writeEpoch);
         } catch (KeepMapping ignored) {

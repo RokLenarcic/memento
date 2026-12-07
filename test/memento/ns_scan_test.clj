@@ -18,14 +18,20 @@
   {mc/tags [:z] mc/cache shared-cache}
   [] 1)
 
+(defn legacy
+  {mc/cache {mc/type mc/caffeine mc/tags [:legacy]}}
+  [] 1)
+
 (deftest test-ns-scan
   (testing "attaches caches to vars with mc/tags, mc/type, or mc/cache"
-    (is (= {:vars #{#'x #'y #'z}
-            :memoized [true true true]
-            :z-shared true}
+    (is (= {:vars #{#'x #'y #'z #'legacy}
+            :memoized [true true true true]
+            :z-shared true
+            :legacy-tags [:legacy]}
            {:vars (set (ns-scan/attach-caches))
-            :memoized [(m/memoized? x) (m/memoized? y) (m/memoized? z)]
-            :z-shared (identical? shared-cache (m/active-cache z))})))
+            :memoized (mapv m/memoized? [x y z legacy])
+            :z-shared (identical? shared-cache (m/active-cache z))
+            :legacy-tags (m/tags legacy)})))
    (testing "attaches a new cache on rescan"
      (let [temp x
            _ (ns-scan/attach-caches)]

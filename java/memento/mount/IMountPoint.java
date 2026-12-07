@@ -24,7 +24,7 @@ public interface IMountPoint {
      * Return cached value, possibly invoking the function with the args to
      * obtain the value. This should be a thread-safe atomic operation.
      *
-     * @param args the function arguments, or {@code null} for a zero-argument call
+     * @param args the function arguments; {@code null} and empty sequences both mean zero arguments
      * @return the loaded or previously cached value
      */
     Object cached(ISeq args);
@@ -32,7 +32,7 @@ public interface IMountPoint {
     /**
      * Look up a cached value without loading it.
      *
-     * @param args the function arguments, or {@code null} for a zero-argument call
+     * @param args the function arguments; {@code null} and empty sequences both mean zero arguments
      * @return the immediately available cached value, or {@link EntryMeta#absent}
      */
     Object ifCached(ISeq args);
@@ -53,7 +53,7 @@ public interface IMountPoint {
     /**
      * Invalidate the cached entry for one argument list.
      *
-     * @param args the function arguments, or {@code null} for a zero-argument call
+     * @param args the function arguments; {@code null} and empty sequences both mean zero arguments
      * @return the cache used for the invalidation
      */
     ICache invalidate(ISeq args);
@@ -83,6 +83,7 @@ public interface IMountPoint {
      */
     ICache addEntries(IPersistentMap argsToVals);
 
+    // Keep wrapper defaults on DelegatingMountPoint so initializing a wrapper does not start this cleaner.
     Cleaner cleaner = Cleaner.create();
 
     static void register(Object guardObject, Runnable cleanupAction) {

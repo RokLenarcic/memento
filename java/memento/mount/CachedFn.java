@@ -2,64 +2,12 @@ package memento.mount;
 
 import clojure.lang.*;
 import memento.base.EntryMeta;
-import memento.base.ICache;
 import memento.base.Segment;
 
-public class CachedFn extends AFunction implements IMountPoint, Cached {
+public class CachedFn extends AFunction implements DelegatingMountPoint {
     private final Object reloadGuard;
     private final IFn originalFn;
     private final Segment segment;
-
-    @Override
-    public IPersistentMap asMap() {
-        return mp.asMap();
-    }
-
-    @Override
-    public Object cached(ISeq args) {
-        return mp.cached(args);
-    }
-
-    @Override
-    public Object ifCached(ISeq args) {
-        return mp.ifCached(args);
-    }
-
-    @Override
-    public Object getTags() {
-        return mp.getTags();
-    }
-
-    @Override
-    public Object handleEvent(Object event) {
-        return mp.handleEvent(event);
-    }
-
-    @Override
-    public ICache invalidate(ISeq args) {
-        return mp.invalidate(args);
-    }
-
-    @Override
-    public ICache invalidateAll() {
-        return mp.invalidateAll();
-    }
-
-    @Override
-    public ICache mountedCache() {
-        return mp.mountedCache();
-    }
-
-    @Override
-    public Segment segment() {
-        return mp.segment();
-    }
-
-    @Override
-    public ICache addEntries(IPersistentMap argsToVals) {
-        return mp.addEntries(argsToVals);
-    }
-
     private final IMountPoint mp;
     private final IPersistentMap meta;
 
@@ -225,13 +173,15 @@ public class CachedFn extends AFunction implements IMountPoint, Cached {
 
     @Override
     public Object applyTo(ISeq arglist) {
-        return EntryMeta.unwrap(mp.mountedCache().cached(segment, arglist));
+        return EntryMeta.unwrap(mp.mountedCache().cached(segment, RT.seq(arglist)));
     }
 
+    @Override
     public IMountPoint getMp() {
         return mp;
     }
 
+    @Override
     public IFn getOriginalFn() {
         return originalFn;
     }

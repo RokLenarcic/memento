@@ -114,9 +114,20 @@
     (.toData ^CaffeineCache_ cache)))
 
 (defn load-data
-  "Load a map in the format returned by to-data and return the cache.
-   Entries with secondary IDs are indexed when the target cache supports it.
-   Older exports with two-element keys still load as values without secondary IDs."
+  "Load a map of exported entries into a Caffeine or Lite cache and return the cache.
+   Nil data is treated as empty. A no-op cache ignores the input.
+
+   Keys must be lists of the form [segment-id args] or [segment-id args secondary-ids].
+   Secondary IDs must be a Clojure or Java set and are indexed when the cache supports it.
+   Malformed data throws IllegalArgumentException before any entries are written."
   [cache data-map]
-  (.loadData ^CaffeineCache_ cache data-map)
-  cache)
+  (cond
+    (identical? cache b/no-cache) cache
+    (instance? CaffeineCache_ cache)
+    (do
+      (when (some? data-map)
+        (when-not (instance? java.util.Map data-map)
+          (throw (IllegalArgumentException. "load-data expects a map or nil")))
+        (.loadData ^CaffeineCache_ cache data-map))
+      cache)
+    :else (throw (IllegalArgumentException. "load-data expects a Caffeine, Lite, or no-op cache"))))

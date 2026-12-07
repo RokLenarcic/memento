@@ -12,7 +12,7 @@ A Clojure memoization library with **scoped caching** and **smart invalidation**
 - **Secondary-index invalidation** - clear related cached data with one call
 - **N+1 query prevention** - populate single-item caches from bulk loads
 - **[Variable per-entry expiry](doc/advanced.md#variable-expiry)** - set TTL based on the cached value itself
-- **[2-3x better performance](doc/performance.md)** - backed by Caffeine
+- **[Caffeine-backed caching](doc/performance.md)** - see how hit time, miss time, and memory use compare with Clojure memoization
 
 ## Feature Matrix
 

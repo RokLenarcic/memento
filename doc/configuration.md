@@ -15,7 +15,7 @@ When using `defmemo` or the 2-argument `memo`, you can mix both in a single map 
 
 ### `defmemo` Macro
 
-`defmemo` works just like `defn` - place Memento configuration keys directly in the function's metadata map alongside any standard Clojure metadata. You can also pass a shared `ICache` instance or a cache-only configuration map under `mc/cache`:
+`defmemo` works just like `defn` - place Memento configuration keys directly in the function's metadata map alongside any standard Clojure metadata. You can also pass a shared `ICache` instance or combine root settings with a cache-only map under `mc/cache`:
 
 ```clojure
 (require '[memento.core :as m]
@@ -58,6 +58,23 @@ When using `defmemo` or the 2-argument `memo`, you can mix both in a single map 
   [user-id]
   (db/fetch-user user-id))
 ```
+
+#### Metadata Configuration
+
+`defmemo`, 1-argument `memo`, and `ns-scan` interpret metadata the same way:
+
+- **With root Memento settings**, `mc/cache` can be an existing cache or a cache-only map.
+  Root settings override the corresponding cache settings or settings in the deprecated
+  `mc/mount` map. Mount-only settings such as `mc/tags` and `mc/seed` inside `mc/cache`
+  are rejected with a message to move them to the root.
+- **With only `mc/cache`**, the legacy form still works: Memento splits the map into
+  mount and cache settings, or accepts a single tag or a vector of tags as shorthand.
+- **With `mc/cache` and an explicit `mc/mount` and no root settings**, the legacy
+  separation still works: `mc/mount` supplies mount settings and `mc/cache` supplies the cache.
+
+Regular metadata such as `:doc` and `:private` does not count as root Memento settings.
+Options valid at both levels, such as `mc/key-fn` and `mc/ret-fn`, remain valid in a
+cache-only map and configure the cache there.
 
 ### `memo` Function
 

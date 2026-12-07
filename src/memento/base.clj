@@ -23,7 +23,7 @@
     (invalidate [this segment] this)
     (invalidate [this segment args] this)
     (invalidateAll [this] this)
-    (addEntries [this f args-to-vals] this)
+    (addEntries [this segment args-to-vals] this)
     (asMap [this] {})
     (asMap [this segment] {})))
 
@@ -34,7 +34,7 @@
   ([^ICache icache segment args] (.invalidate icache segment args))
   ([^ICache icache segment] (.invalidate icache segment)))
 (defn invalidate-all [^ICache icache] (.invalidateAll icache))
-(defn put-all [^ICache icache f args-to-vals] (.addEntries icache f args-to-vals))
+(defn put-all [^ICache icache segment args-to-vals] (.addEntries icache segment args-to-vals))
 (defn as-map
   ([^ICache icache] (.asMap icache))
   ([^ICache icache segment] (.asMap icache segment)))

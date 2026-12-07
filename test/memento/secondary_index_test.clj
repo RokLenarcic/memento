@@ -3,9 +3,10 @@
             [memento.base :as b]
             [memento.core :as m]
             [memento.config :as mc])
-  (:import (java.lang.ref ReferenceQueue WeakReference)
-           (memento.base EntryMeta)
-           (memento.caffeine SecondaryIndex)))
+  (:import (java.lang Thread$State)
+           (java.lang.ref ReferenceQueue WeakReference)
+           (memento.base EntryMeta InvalidationTimeline)
+           (memento.caffeine SecondaryIndex SpecialPromise)))
 
 (def inf {mc/type mc/caffeine})
 
@@ -198,19 +199,46 @@
       (is (thrown-with-msg? IllegalStateException #"already completed"
                             (finish! true))))))
 
+(defn- call-in-background [f]
+  (let [thread (promise)]
+    [thread (future (deliver thread (Thread/currentThread)) (f))]))
+
+(defn- await-parked [thread-promise ^Class owner method state]
+  (let [^Thread thread (deref thread-promise 5000 nil)
+        class-name (.getName owner)
+        deadline (+ (System/nanoTime) 5000000000)]
+    (when thread
+      (loop []
+        (cond
+          (and (= state (.getState thread))
+               (some (fn [^StackTraceElement frame]
+                       (and (= class-name (.getClassName frame))
+                            (= method (.getMethodName frame))))
+                     (.getStackTrace thread))) true
+          (< (System/nanoTime) deadline) (do (Thread/sleep 1) (recur))
+          :else false)))))
+
+(defn- await-lockout [thread]
+  (await-parked thread InvalidationTimeline "awaitQuiescent" Thread$State/TIMED_WAITING))
+
+(defn- await-load [thread]
+  (await-parked thread SpecialPromise "await" Thread$State/WAITING))
+
 (deftest open-invalidation-window-does-not-spin-test
-  (testing "a cold load locked out by an open window waits instead of retrying"
-    (let [calls (atom 0)
-          f (m/memo (fn [x] (m/with-sec-id (swap! calls inc) [:window x])) inf)
-          finish! (m/start-invalidation! [:window 1])
-          caller (future (f 1))]
-      (is (= {:while-open :timeout :calls-while-open 1}
-             {:while-open (deref caller 500 :timeout)
-              :calls-while-open @calls}))
-      (finish! true)
-      (is (= {:result 2 :calls 2}
-             {:result (deref caller 5000 :timeout)
-              :calls @calls}))))
+  (doseq [[label warm? invalidate?] [["a cold load waits instead of retrying" false true]
+                                    ["a cache hit waits without reloading" true true]
+                                    ["ending a window without invalidating preserves the entry" true false]]]
+    (testing label
+      (let [calls (atom 0)
+            f (m/memo #(m/with-sec-id (swap! calls inc) ::window) inf)]
+        (when warm? (f))
+        (let [finish! (m/start-invalidation! ::window)
+              [thread result] (call-in-background f)
+              expected (if invalidate? 2 1)]
+          (try
+            (is (= [true 1] [(await-lockout thread) @calls]))
+            (finally (finish! invalidate?)))
+          (is (= [expected expected] [(deref result 5000 :timeout) @calls]))))))
   (testing "concurrent joiners on a cold load during an open window park without triggering redundant loads"
     (let [calls (atom 0)
           started (promise)
@@ -222,50 +250,19 @@
                           @release)
                         (m/with-sec-id n [:window-joiners x])))
                     inf)
-          finish! (m/start-invalidation! [:window-joiners 1])
-          loader (future (f 1))]
-      @started
-      (let [joiners (doall (repeatedly 4 #(future (f 1))))]
-        (Thread/sleep 50)
-        (deliver release true)
-        ;; Wait while the lockout is still open: joiners must park rather than re-running f.
-        (is (= {:loader :timeout
-                :joiners [:timeout :timeout :timeout :timeout]
-                :calls-while-open 1}
-               {:loader (deref loader 300 :timeout)
-                :joiners (mapv #(deref % 50 :timeout) joiners)
-                :calls-while-open @calls}))
-        (finish! true)
-        (is (= {:loader 2
-                :joiners [2 2 2 2]
-                :calls 2}
-               {:loader (deref loader 5000 :timeout)
-                :joiners (mapv #(deref % 5000 :timeout) joiners)
-                :calls @calls})))))
-  (testing "a cache hit locked out by an open window waits without reloading"
-    (let [calls (atom 0)
-          f (m/memo (fn [x] (m/with-sec-id (swap! calls inc) [:window-hit x])) inf)]
-      (is (= 1 (f 1)))
-      (let [finish! (m/start-invalidation! [:window-hit 1])
-            caller (future (f 1))]
-        (is (= {:while-open :timeout :calls-while-open 1}
-               {:while-open (deref caller 500 :timeout)
-                :calls-while-open @calls}))
-        (finish! true)
-        (is (= {:result 2 :calls 2}
-               {:result (deref caller 5000 :timeout)
-                :calls @calls})))))
-  (testing "ending a window without invalidating preserves the entry"
-    (let [calls (atom 0)
-          f (m/memo (fn [x] (m/with-sec-id (swap! calls inc) [:window-keep x])) inf)]
-      (is (= 1 (f 1)))
-      (let [finish! (m/start-invalidation! [:window-keep 1])
-            caller (future (f 1))]
-        (is (= :timeout (deref caller 500 :timeout)))
-        (finish! false)
-        (is (= {:result 1 :calls 1}
-               {:result (deref caller 5000 :timeout)
-                :calls @calls})))))
+          results (m/with-invalidation [[:window-joiners 1]]
+                    (let [[loader-thread loader] (call-in-background #(f 1))]
+                      (try
+                        (is (true? (deref started 5000 :timeout)))
+                        (let [joiners (vec (repeatedly 4 #(call-in-background (fn [] (f 1)))))
+                              threads (mapv first joiners)]
+                          (is (every? await-load threads))
+                          (deliver release true)
+                          (is (= [true 1] [(every? await-lockout (conj threads loader-thread)) @calls]))
+                          (into [loader] (map second) joiners))
+                        (finally
+                          (deliver release true)))))]
+      (is (= [[2 2 2 2 2] 2] [(mapv #(deref % 5000 :timeout) results) @calls]))))
   (testing "an unrelated secondary ID is not locked out"
     (let [calls (atom 0)
           f (m/memo (fn [x] (m/with-sec-id (swap! calls inc) [:window-other x])) inf)
@@ -291,7 +288,14 @@
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"write failed"
                           (m/with-invalidation [[:with-invalidation 1]]
                             (throw (ex-info "write failed" {})))))
-    (is (= 1 (count (b/as-map cache))))))
+    (is (= 1 (count (b/as-map cache)))))
+  (testing "cleanup throwing the same exception preserves the original exception"
+    (let [failure (ex-info "write failed" {})]
+      (with-redefs [m/start-invalidation! (fn [& _] (fn [_] (throw failure)))]
+        (is (identical? failure
+                        (try
+                          (m/with-invalidation [::same-failure] (throw failure))
+                          (catch Throwable t t))))))))
 
 (deftest secondary-invalidation-dispatch-test
   (let [events (atom [])
@@ -381,14 +385,6 @@
                b/finalize-invalidation!])))))
 
 (deftest invalidation-during-load-test
-  (testing "bulk invalidation test"
-    (let [a (atom 0)
-          c (m/memo (fn [] (Thread/sleep 300)
-                      (m/with-sec-id (swap! a inc) [:xx 1]))
-                    inf)]
-      (future (Thread/sleep 15)
-              (m/memo-clear-sec-id! [:xx 1]))
-      (is (= 2 (c)))))
   (testing "secondary-ID invalidation during load does not store stale result"
     (let [started (promise)
           release? (atom false)
@@ -493,7 +489,8 @@
                         (m/with-sec-id n [:timeline-release 1])))
                     inf)]
       (is (= 1 (c)))
-      ;; Leave the old secondary-index pointer behind, then let it encounter the new promise.
+       ;; Any remaining index pointer has the old write epoch. The timeline rejects the new
+       ;; load when its result reveals the invalidated ID.
       (m/memo-clear! c)
       (let [load (future (c))]
         @started
@@ -564,33 +561,38 @@
       (reset! release? true)
       (is (= {:result 2 :retry-interrupted true}
              {:result @load :retry-interrupted @retry-interrupted?}))))
-  (testing "cache invalidation interrupts an in-flight load and clears the interrupt before retry"
-    (let [started (promise)
-          interrupted? (promise)
-          retry-interrupted? (atom nil)
-          calls (atom 0)
-          c (m/memo (fn []
-                      (let [n (swap! calls inc)]
-                        (if (= n 1)
-                          (do
-                            (deliver started true)
-                            (try
-                              (Thread/sleep 5000)
-                              (deliver interrupted? false)
-                              (catch InterruptedException _
-                                (deliver interrupted? true)
-                                (.interrupt (Thread/currentThread)))))
-                          (reset! retry-interrupted? (.isInterrupted (Thread/currentThread))))
-                        n))
-                    inf)
-          load (future (c))]
-      @started
-      (m/memo-clear-cache! (m/active-cache c))
-      (is (= {:result 2 :interrupted true :retry-interrupted false :map {nil 2}}
-             {:result (deref load 5000 :timeout)
-              :interrupted (deref interrupted? 5000 :timeout)
-              :retry-interrupted @retry-interrupted?
-              :map (m/as-map c)}))))
+  (doseq [[scope clear!] [["segment" m/memo-clear!]
+                          ["cache" #(m/memo-clear-cache! (m/active-cache %))]]]
+    (testing (str scope " invalidation interrupts an in-flight load and clears the interrupt before retry")
+      (let [started (promise)
+            release (promise)
+            interrupted? (promise)
+            retry-interrupted? (atom nil)
+            calls (atom 0)
+            c (m/memo (fn []
+                        (let [n (swap! calls inc)]
+                          (if (= n 1)
+                            (do
+                              (deliver started true)
+                              (try
+                                @release
+                                (deliver interrupted? false)
+                                (catch InterruptedException _
+                                  (deliver interrupted? true)
+                                  (.interrupt (Thread/currentThread)))))
+                            (reset! retry-interrupted? (.isInterrupted (Thread/currentThread))))
+                          n))
+                      inf)
+            load (future (c))]
+        (try
+          (is (true? (deref started 5000 :timeout)))
+          (clear! c)
+          (is (= {:result 2 :interrupted true :retry-interrupted false :map {nil 2}}
+                 {:result (deref load 5000 :timeout)
+                  :interrupted (deref interrupted? 5000 :timeout)
+                  :retry-interrupted @retry-interrupted?
+                  :map (m/as-map c)}))
+          (finally (deliver release true))))))
   (testing "secondary-ID invalidation uses Clojure equivalency"
     (let [calls (atom 0)
           f (m/memo (fn [x] (m/with-sec-id [x (swap! calls inc)] [:equiv (int x)])) inf)]
@@ -600,11 +602,11 @@
       (is (= {:cleared {} :reloaded [1 2]}
              {:cleared (m/as-map f) :reloaded (f 1)}))
       ;; Lockout with equivalent ID blocks concurrent reads until finished
-      (let [finish! (m/start-invalidation! [:equiv (long 1)] :extra-1 :extra-2)
-            caller (future (f 1))]
-        (is (= :timeout (deref caller 200 :timeout)))
-        (finish! true)
-        (is (= [1 3] (deref caller 5000 :timeout))))))
+      (let [result (m/with-invalidation [[:equiv (long 1)] :extra-1 :extra-2]
+                     (let [[thread result] (call-in-background #(f 1))]
+                       (is (await-lockout thread))
+                       result))]
+        (is (= [1 3] (deref result 5000 :timeout))))))
   (testing "nil secondary ID works across indexing, invalidation, and with-invalidation"
     (let [calls (atom 0)
           f (m/memo (fn [x] (m/with-sec-id [x (swap! calls inc)] nil)) inf)]
@@ -620,35 +622,30 @@
           c (m/memo (fn [] (swap! a inc)) inf)]
       (m/memo-clear! c)
       (is (= {:result 1 :map {nil 1}}
-             {:result (c) :map (m/as-map c)}))))
-  (testing "Invalidation during load test"
-    (let [a (atom 0)
-          after (atom 0)
-          c (m/memo (fn [] (let [r (swap! a inc)]
-                             (Thread/sleep 300)
-                             [r (swap! after inc)])) inf)]
-      (future (Thread/sleep 10)
-              (m/memo-clear! c))
-      (is (= [2 1] (c))))))
+             {:result (c) :map (m/as-map c)})))))
 
 (deftest joiner-sees-retried-value-after-invalidate-during-load-test
   (testing "joiner blocked on a load that gets invalidated mid-compute re-loops and observes the retried load's value"
     (let [calls (atom 0)
           started (promise)
-          release? (atom false)
+          release (promise)
           c (m/memo (fn []
                       (let [n (swap! calls inc)]
                         (when (= n 1)
                           (deliver started true)
-                          (while (not @release?)
-                            (Thread/onSpinWait)))
+                          @release)
                         n))
                     inf)
-          loader (future (c))
-          _ @started
-          joiner (future (c))]
-      (Thread/sleep 50)
-      (m/memo-clear! c)
-      (reset! release? true)
-      (is (= {:loader 2 :joiner 2 :map {nil 2} :calls 2}
-             {:loader @loader :joiner @joiner :map (m/as-map c) :calls @calls})))))
+          loader (future (c))]
+      (try
+        (is (true? (deref started 5000 :timeout)))
+        (let [[thread joiner] (call-in-background c)]
+          (is (await-load thread))
+          (m/memo-clear! c)
+          (deliver release true)
+          (is (= {:loader 2 :joiner 2 :map {nil 2} :calls 2}
+                 {:loader (deref loader 5000 :timeout)
+                  :joiner (deref joiner 5000 :timeout)
+                  :map (m/as-map c)
+                  :calls @calls})))
+        (finally (deliver release true))))))

@@ -4,8 +4,9 @@
             [memento.config :as mc]
             [memento.core :as core]
             [clojure.test :refer :all])
-  (:import (memento.base Segment)
-           (memento.mount TagsUnloader)))
+  (:import (clojure.lang IFn MultiFn)
+           (memento.base Segment)
+           (memento.mount Cached IMountPoint TagsUnloader)))
 
 (deftest cache-tags-test
   (testing "Add tags"
@@ -79,15 +80,41 @@
       {mc/tags [:a] mc/ttl 5 mc/fade 10 mc/cache c}
       [{mc/tags [:a] mc/ttl 5 mc/fade 10} c]
 
+      {:doc "legacy" mc/cache {mc/tags [:legacy] mc/key-fn first mc/size< 5 mc/ttl 10}}
+      [{mc/tags [:legacy] mc/key-fn first mc/ttl 10} {mc/size< 5 mc/ttl 10}]
+
+      {mc/cache [:legacy :request]}
+      [{mc/tags [:legacy :request]} {}]
+
+      {mc/cache :legacy}
+      [{mc/tags [:legacy]} {}]
+
+      {mc/cache c}
+      [{} c]
+
+      {mc/cache {mc/key-fn first} mc/mount :legacy}
+      [{mc/tags [:legacy]} {mc/key-fn first}]
+
+      {mc/cache {mc/key-fn first} mc/mount {}}
+      [{} {mc/key-fn first}]
+
+      {mc/cache {mc/key-fn first mc/size< 20}
+       mc/mount {mc/id :legacy mc/tags [:legacy]}
+       mc/tags nil mc/size< 10}
+      [{mc/id :legacy mc/tags nil} {mc/key-fn first mc/size< 10}]
+
       {:doc "plain"}
       [{} {}]
 
       {}
       [{} {}])
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot combine an ICache"
-                          (m/meta-confs {mc/cache c mc/size< 5})))
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"must be an ICache"
-                          (m/meta-confs {mc/cache :invalid})))))
+    (are [metadata message]
+      (thrown-with-msg? clojure.lang.ExceptionInfo message (m/meta-confs metadata))
+      {mc/cache c mc/size< 5}                    #"Cannot combine an ICache"
+      {mc/cache :legacy mc/tags [:root]}         #"must be an ICache"
+      {mc/cache {mc/tags [:legacy]} mc/type nil}  #"Move mount-only settings.*:memento.core/tags"
+      {mc/cache {mc/bind-mode :keep} mc/ttl 5}   #"Move mount-only settings.*:memento.core/bind-mode"
+      {mc/cache {mc/mount :legacy} mc/tags []}   #"Move mount-only settings.*:memento.core/mount")))
 
 (deftest prim-hinted?-test
   (are [var-meta expected] (= expected (m/prim-hinted? var-meta))
@@ -259,6 +286,30 @@
       (is (= 1 @access-count))
       (is (= orig-multi-fn (core/memo-unwrap odd-even)))
       (is (= true (core/memoized? odd-even))))))
+
+(deftest empty-argument-sequence-test
+  (doseq [multimethod? [false true]
+          tagged? [false true]]
+    (testing (str (if tagged? "Tagged " "Untagged ") (if multimethod? "multimethod" "function"))
+      (let [calls (atom 0)
+            load-value (fn [& _] (swap! calls inc))
+            original (if multimethod?
+                       (doto (MultiFn. "empty-args" (constantly :default) :default (atom (make-hierarchy)))
+                         (.addMethod :default load-value))
+                       load-value)
+            conf (cond-> {mc/type mc/caffeine}
+                   tagged? (assoc mc/tags [::empty-args]))
+            ^IFn f (core/memo original conf)
+            ^IMountPoint mp (.getMp ^Cached f)]
+        (is (= [1 1 1 1 {nil 1}]
+               [(f) (.applyTo f '()) (.ifCached mp '()) (.cached mp '()) (core/as-map f)]))
+        (.invalidate mp '())
+        (is (= [true 2 2 3 {nil 2 ['()] 3}]
+               [(identical? b/absent (.ifCached mp nil))
+                (.applyTo f '()) (f) (f '()) (core/as-map f)]))
+        (.invalidate mp '())
+        (is (= [4 4 {nil 4 ['()] 3}]
+               [(.cached mp '()) (f) (core/as-map f)]))))))
 
 (deftest wrap-fn-test
   (testing "mount-level ret-fn and ret-ex-fn handle 0-arg, multi-arg, and variadic fns"

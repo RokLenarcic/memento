@@ -8,12 +8,13 @@
   All other `defn` metadata (docstring, arglists, type hints) is kept.
 - `defmemo`, 1-arg `memo`, and `ns-scan` now read Memento configuration keys directly from
   the root of var metadata (e.g. `{mc/type mc/caffeine mc/ttl [5 :m] mc/tags [:request]}`).
-  `mc/cache` (`:memento.core/cache`) is reserved for passing an `ICache` instance or a
-  cache-only configuration map; `mc/mount` (`:memento.core/mount`) has been removed.
+  With root settings, `mc/cache` accepts an `ICache` instance or a cache-only map.
+  Legacy nested metadata still works; `mc/mount` (`:memento.core/mount`) is deprecated.
   `ns-scan/attach-caches` matches vars with `mc/type`, `mc/cache`, or `mc/tags` metadata.
 - `defmemo` throws at macro expansion time on primitive (`long`/`double`) type hints,
   because memoized functions cannot implement the primitive invoke interfaces.
 - Removed `mcc/stats`, `memento.caffeine/stats`, and `mcc/weak-values`.
+- Upgraded the Caffeine dependency to 3.3.1.
 
 ## 3.0.89
 

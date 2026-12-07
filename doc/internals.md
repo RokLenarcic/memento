@@ -165,16 +165,16 @@ widest practical overlap; cross-backend atomicity is not implied.
 
 #### Load Sequence (with secondary-ID checking)
 
-1. Publish a `SpecialPromise` for the key. If this thread published it, retain the current
-    secondary-invalidation timeline node immediately before invoking the cached function.
+1. When creating a `SpecialPromise` for a missing key, capture the current secondary-invalidation
+    timeline node in the promise. Publish the promise before calling the cached function.
 2. Before publishing the result, compare the promise's scalar epoch with the latest clear
     for its segment ID and the latest whole-cache clear, both recorded by the cache instance.
     If the load predates either, discard it and retry. A whole-cache clear supersedes all
     earlier segment clears and drops their epoch map.
 3. For a cacheable result with secondary IDs, add its secondary-index entries before calling
-    `deliver`, so a subsequent secondary-ID invalidation can find the pending promise. `deliver`
-    checks whether any result secondary ID was active at the load's start or began invalidation
-    before its timeline snapshot.
+    `deliver`, so a secondary-ID invalidation can find the pending promise during publication.
+    `deliver` checks the timeline for invalidations on the result's IDs that were active at the
+    load's start or began before validation.
 4. After staging the result on the promise, replace it with a `CacheEntry`, or remove it for
     `do-not-cache`. Both use the same invalidation checks. A candidate that isn't stored removes
     any prospective secondary-index entries.
@@ -253,18 +253,16 @@ The transitions are:
 
 ### Thread Interruption
 
-When a secondary-ID invalidation finds a `SpecialPromise` through an existing secondary-index entry:
-- The loading thread is interrupted
-- This allows long-running loads to abort early
-- The load will be retried after invalidation completes
+A key, segment, or whole-cache clear can invalidate a resident `SpecialPromise` directly,
+interrupting the loading thread so it can stop early. Segment and whole-cache clears also record
+an epoch that rejects older loads even if the clear did not find their promises in the cache.
 
-Secondary-index pointers are removed lazily. If a stale pointer remains for a key that has since
-started a different load, the promise has no write epoch or result secondary IDs yet, so the
-invalidation conservatively interrupts that load. This can cause one unnecessary retry, but it
-cannot return stale data or remove a later published entry.
-
-For a first load whose result-derived secondary IDs are not known yet, the timeline detects the
-overlap when the result completes; such a load cannot be interrupted through the index.
+Secondary-ID invalidation can interrupt a loader during publication: the cache registers the
+prospective entry's secondary IDs before replacing the promise, and `invalidateIndexed` can
+invalidate that promise only if its write epoch matches the index pointer's. A stale pointer
+cannot interrupt a newer load. Before the result's IDs are registered, overlaps are detected
+through the timeline once the IDs are known. Rejecting a load through timeline validation alone
+does not interrupt the thread.
 
 ### Reusing the Timeline
 

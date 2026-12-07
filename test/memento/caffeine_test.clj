@@ -7,7 +7,7 @@
             [memento.caffeine :refer :all]
             [memento.caffeine.config :as mcc])
   (:import (com.github.benmanes.caffeine.cache RemovalCause)
-           (java.util AbstractMap)
+           (java.util AbstractMap ArrayList HashSet)
            (java.util.concurrent Executor)
            (memento.base CacheKey Durations Segment)
            (memento.caffeine CaffeineCache_ Expiry)))
@@ -200,10 +200,46 @@
       (c 1)
       (is (= (to-data (m/active-cache c)) {["A" '(1)] 1}))))
   (testing "Deserializes"
-    (let [c (m/memo identity {mc/type mc/caffeine mc/id "A"})]
-      (load-data (m/active-cache c) {["X" '(4)] 5})
-      (is (= (b/as-map (m/active-cache c))
-             {(CacheKey. "X" [4]) 5})))))
+    (let [cache (m/create {mc/type mc/caffeine})]
+      (load-data cache {["X" '(4)] 5})
+      (is (identical? cache (load-data cache nil)))
+      (is (= {(CacheKey. "X" [4]) 5} (b/as-map cache))))))
+
+(deftest load-data-into-no-op-cache-test
+  (let [disabled-cache (with-redefs [mc/enabled? false]
+                         (m/create {mc/type mc/caffeine}))]
+    (doseq [cache [(m/create {mc/type mc/none}) disabled-cache]]
+      (is (nil? (to-data cache)))
+      (are [data] (identical? cache (load-data cache data))
+        (to-data cache)
+        {[::export [1]] :value}))))
+
+(deftest load-data-with-java-secondary-ids-test
+  (let [cache (m/create {mc/type mc/caffeine})
+        java-key (ArrayList. [::java-export [1] (HashSet. [::java-secondary-id])])]
+    (load-data cache {java-key nil [::java-export [2] #{}] :plain})
+    (is (= [{[::java-export [1] #{::java-secondary-id}] nil
+             [::java-export [2]] :plain}
+            {[::java-export [2]] :plain}]
+           [(to-data cache)
+            (do (m/memo-clear-sec-id! ::java-secondary-id) (to-data cache))]))))
+
+(deftest load-data-rejects-malformed-data-before-writing-test
+  (let [cache (m/create {mc/type mc/caffeine})
+        original {[::export [0]] :original}]
+    (load-data cache original)
+    (is (thrown-with-msg? IllegalArgumentException #"expects a map or nil"
+                          (load-data cache [])))
+    (are [bad-key message]
+      (thrown-with-msg? IllegalArgumentException message
+                        (load-data cache (array-map [::export [1]] :valid-before-error
+                                                    bad-key :invalid)))
+      ::export               #"must be lists"
+      [::export]             #"must have two or three elements"
+      [::export [2] #{} nil]  #"must have two or three elements"
+      [::export [2] []]       #"secondary IDs must be a Clojure or Java set"
+      [::export [2] nil]      #"secondary IDs must be a Clojure or Java set")
+    (is (= original (to-data cache)))))
 
 (deftest exported-secondary-ids-survive-edn-round-trip-test
   (let [conf {mc/type mc/caffeine mc/id ::export}

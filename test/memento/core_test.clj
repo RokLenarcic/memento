@@ -51,8 +51,9 @@
                      (swap! access-count inc)
                      (Thread/sleep 100)
                      x))]
-      (every? identity (pvalues (slow-identity 5) (slow-identity 5)))
-      (is (= @access-count 1))))
+      (is (= {:values [5 5] :calls 1}
+             {:values (vec (pvalues (slow-identity 5) (slow-identity 5)))
+              :calls @access-count}))))
   (testing "That exceptions are correctly unwrapped."
     (is (thrown? ClassNotFoundException ((factory (fn [] (throw (ClassNotFoundException.)))))))
     (is (thrown? IllegalArgumentException ((factory (fn [] (throw (IllegalArgumentException.))))))))
@@ -381,6 +382,19 @@
   `(m/if-cached [~binding-sym ~(cons fn-sym (list arg))] ~binding-sym ::none))
 
 (deftest if-cached-test
+  (testing "invalid binding forms report syntax errors even with assertions disabled"
+    (binding [*assert* false]
+      (are [form message]
+        (let [cause (try
+                      (macroexpand form)
+                      (catch clojure.lang.Compiler$CompilerException ex
+                        (ex-cause ex)))]
+          (and (instance? IllegalArgumentException cause)
+               (= message (ex-message cause))))
+        '(memento.core/if-cached (v (f)) v) "if-cached requires a binding vector with exactly two forms"
+        '(memento.core/if-cached [v] v)     "if-cached requires a binding vector with exactly two forms"
+        '(memento.core/if-cached [v :f] v)  "if-cached requires a function call as the second binding form"
+        '(memento.core/if-cached [v ()] v)  "if-cached requires a function call as the second binding form")))
   (testing "if-cached evaluates arguments and handles 0-arg, expressions, non-symbol fn exprs, seq call forms, and cached nil"
     (let [x (m/memo (fn
                       ([] :zero)

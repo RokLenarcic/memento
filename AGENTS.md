@@ -15,7 +15,7 @@ This document provides an analysis of the Memento caching library for AI assista
 
 - **Minimum Java**: 11+
 - **Clojure dependency**: 1.10.3
-- **Caffeine dependency**: 3.2.4
+- **Caffeine dependency**: 3.3.1
 
 ## Directory Structure
 

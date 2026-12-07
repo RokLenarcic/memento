@@ -80,9 +80,9 @@
 
    (fn [mnt-point event] void)
 
-   Useful generally to push data into the related cache, the mnt-point parameter implement MountPoint protocol
-   so you can invoke memo-add! and such on it. The event can be any data, it's probably best to come up with
-   a format that enables the functions that receive the event to be able to tell them apart."
+   Useful for pushing data into the related cache. The mnt-point parameter implements
+   memento.mount.IMountPoint, so you can invoke memo-add! and similar functions on it.
+   The event can be any data. Choose a format that lets handlers distinguish event types."
   :memento.core/evt-fn)
 
 (def seed
@@ -166,11 +166,17 @@
    :d TimeUnit/DAYS})
 
 (def cache
-  "Var metadata key for passing an ICache instance or a cache-configuration map
-  directly when using defmemo, 1-arg memo, or ns-scan. All keys inside this map
-  go directly to the cache configuration (even keys like key-fn/ret-fn/ret-ex-fn
-  that otherwise default to mount configuration when placed at the metadata root)."
+  "Metadata key for passing an ICache instance or a configuration map to defmemo,
+   1-arg memo, or ns-scan. When root Memento settings or an explicit mount are
+   supplied, the map configures only the cache. Otherwise the legacy combined
+   configuration (mount and cache settings, or a tag shorthand) is accepted."
   :memento.core/cache)
+
+(def ^:deprecated mount
+  "Deprecated metadata key for mount settings. Use root metadata settings instead.
+   Accepts a map, a single tag, or a vector of tags. Root mount settings override
+   any matching keys here."
+  :memento.core/mount)
 
 (def ret-ex-fn
   "Cache and function bind setting, a function that is run to process the throwable thrown by the function,

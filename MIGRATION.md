@@ -1,32 +1,38 @@
 # Migration Guide
 
+## Unreleased Metadata Configuration
+
+`defmemo`, 1-arg `memo`, and `ns-scan` now support Memento settings at the root of
+metadata. Nested metadata from `v3.0.93` still works. `mc/mount` is deprecated;
+move its mount settings to the root when updating your configuration.
+
+```clojure
+;; Legacy form (still supported)
+(m/defmemo get-user
+  {mc/cache {mc/type mc/caffeine mc/ttl [5 :m]}
+   mc/mount {mc/tags [:request]}}
+  [user-id]
+  ...)
+
+;; Root-level form
+(m/defmemo get-user
+  {mc/type mc/caffeine
+   mc/ttl [5 :m]
+   mc/tags [:request]}
+  [user-id]
+  ...)
+```
+
+Adding any root Memento setting makes a nested `mc/cache` map cache-only. Move
+mount-only settings such as `mc/tags` and `mc/seed` out of that map when migrating.
+Move legacy mount callbacks such as `mc/key-fn` and `mc/ret-fn` to the root too if
+they were previously in a combined `mc/cache` map. See [Metadata Configuration](doc/configuration.md#metadata-configuration)
+for the precedence rules.
+
 ## Unreleased Breaking Changes
 
-If upgrading past 3.0.89:
-
-1. **Root-level metadata config & `mc/mount` removed**:
-   - `defmemo`, 1-arg `memo`, and `ns-scan` now read Memento config keys directly from the root of var metadata instead of nested under `mc/cache` and `mc/mount`.
-   - `mc/mount` (`:memento.core/mount`) has been removed.
-   - `mc/cache` (`:memento.core/cache`) is now reserved for passing an `ICache` instance or a cache-only config map.
-   - `ns-scan/attach-caches` matches vars with `mc/type`, `mc/cache`, or `mc/tags` metadata.
-   ```clojure
-   ;; Old
-   (m/defmemo get-user
-     {mc/cache {mc/type mc/caffeine mc/ttl [5 :m]}
-      mc/mount {mc/tags [:request]}}
-     [user-id]
-     ...)
-
-   ;; New
-   (m/defmemo get-user
-     {mc/type mc/caffeine
-      mc/ttl [5 :m]
-      mc/tags [:request]}
-     [user-id]
-     ...)
-   ```
-2. **Primitive type hints rejected in `defmemo`**: `defmemo` now throws at macro-expansion time on `long`/`double` primitive type hints because memoized functions cannot implement primitive invoke interfaces.
-3. **Removed Caffeine options**: `mcc/stats`, `memento.caffeine/stats`, and `mcc/weak-values` have been removed.
+1. **Primitive type hints rejected in `defmemo`**: `defmemo` throws at macro-expansion time on `long`/`double` primitive type hints because memoized functions cannot implement primitive invoke interfaces.
+2. **Removed Caffeine options**: `mcc/stats`, `memento.caffeine/stats`, and `mcc/weak-values` have been removed.
 
 ## Migrating to Version 3.0
 

@@ -40,7 +40,6 @@ public class SpecialPromise {
     private volatile InvalidationTimeline.Operation timelineStart;
     private volatile Object result;
     private volatile IPersistentSet rejectedLockoutIds;
-    private volatile boolean superseded;
     private volatile int state = AVAILABLE;
 
     SpecialPromise(long epoch, InvalidationTimeline.Operation start) {
@@ -108,12 +107,8 @@ public class SpecialPromise {
                 && SecondaryIndex.INSTANCE.isInvalid(start, (EntryMeta) r));
     }
 
-    void supersede() {
-        superseded = true;
-    }
-
     boolean canReturnAfterEviction(Object r, long latestInvalidation) {
-        return !superseded && !invalidatedSinceStart(r, latestInvalidation) && !isInvalid();
+        return !invalidatedSinceStart(r, latestInvalidation) && !isInvalid();
     }
 
 
