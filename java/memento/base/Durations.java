@@ -6,37 +6,20 @@ import clojure.lang.Keyword;
 import clojure.lang.Seqable;
 
 import java.math.BigInteger;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 public class Durations {
     private static final BigInteger MAX_AMOUNT = BigInteger.valueOf(Long.MAX_VALUE);
 
-    /**
-     * (def timeunits
-     *   "Timeunits keywords"
-     *   {:ns TimeUnit/NANOSECONDS
-     *    :us TimeUnit/MICROSECONDS
-     *    :ms TimeUnit/MILLISECONDS
-     *    :s TimeUnit/SECONDS
-     *    :m TimeUnit/MINUTES
-     *    :h TimeUnit/HOURS
-     *    :d TimeUnit/DAYS})
-     */
-    private static final Map<Object, TimeUnit> timeunits = init();
-
-    private static Map<Object, TimeUnit> init() {
-        Map<Object, TimeUnit> m = new HashMap<>();
-        m.put(Keyword.intern("ns"), TimeUnit.NANOSECONDS);
-        m.put(Keyword.intern("us"), TimeUnit.MICROSECONDS);
-        m.put(Keyword.intern("ms"), TimeUnit.MILLISECONDS);
-        m.put(Keyword.intern("s"), TimeUnit.SECONDS);
-        m.put(Keyword.intern("m"), TimeUnit.MINUTES);
-        m.put(Keyword.intern("h"), TimeUnit.HOURS);
-        m.put(Keyword.intern("d"), TimeUnit.DAYS);
-        return m;
-    }
+    private static final Map<Keyword, TimeUnit> timeunits = Map.of(
+            Keyword.intern("ns"), TimeUnit.NANOSECONDS,
+            Keyword.intern("us"), TimeUnit.MICROSECONDS,
+            Keyword.intern("ms"), TimeUnit.MILLISECONDS,
+            Keyword.intern("s"), TimeUnit.SECONDS,
+            Keyword.intern("m"), TimeUnit.MINUTES,
+            Keyword.intern("h"), TimeUnit.HOURS,
+            Keyword.intern("d"), TimeUnit.DAYS);
 
     private static long parseAmount(Object amtObj, Object original) {
         if (amtObj instanceof BigInt || amtObj instanceof BigInteger) {
@@ -74,7 +57,7 @@ public class Durations {
             if (s != null && s.next() != null && s.next().next() == null) {
                 long amt = parseAmount(s.first(), o);
                 Object unitKey = s.next().first();
-                TimeUnit unit = timeunits.get(unitKey);
+                TimeUnit unit = unitKey == null ? null : timeunits.get(unitKey);
                 if (unit == null) {
                     throw new IllegalArgumentException(
                             "Unknown time unit: " + unitKey + ", expected one of " + timeunits.keySet());

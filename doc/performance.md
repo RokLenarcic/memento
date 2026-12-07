@@ -90,6 +90,9 @@ record reachable from the expiry callback.
   (mm/measure (.get data (.rawMap cache)) :bytes true))
 ```
 
+<details>
+<summary>Raw Criterium Output</summary>
+
 ## Memoize
 
 #### All hits
@@ -317,3 +320,5 @@ Found 1 outliers in 30 samples (3,3333 %)
 	low-severe	 1 (3,3333 %)
  Variance from outliers : 28,5678 % Variance is moderately inflated by outliers
 ```
+
+</details>

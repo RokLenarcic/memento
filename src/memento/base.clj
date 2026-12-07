@@ -110,6 +110,20 @@
       (run! #(finalize-invalidator! failures sec-ids % invalidate?) started)
       (throw-failures! failures))))
 
+(defn ^:no-doc run-with-invalidation [sec-ids body-fn]
+  (let [finish! (start-secondary-invalidation-all! (seq sec-ids))
+        result (try
+                 (body-fn)
+                 (catch Throwable failure
+                   (try
+                     (finish! false)
+                     (catch Throwable cleanup
+                       (when-not (identical? failure cleanup)
+                         (.addSuppressed failure cleanup))))
+                   (throw failure)))]
+    (finish! true)
+    result))
+
 (defmethod new-cache :memento.core/none [_] no-cache)
 
 (defn base-create-cache

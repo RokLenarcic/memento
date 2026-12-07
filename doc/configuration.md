@@ -1,216 +1,139 @@
 # Configuration Guide
 
-This guide covers all configuration options for Memento caches.
+Memento separates settings into two layers:
 
-## Overview
+1. **Cache configuration** - Controls storage and eviction (`mc/type`, `mc/size<`, `mc/ttl`, `mc/fade`, etc.)
+2. **Mount configuration** - Controls how a function binds to a cache (`mc/tags`, `mc/key-fn`, `mc/ret-fn`, `mc/id`, etc.)
 
-Memento has two types of configuration:
+In `defmemo` and 2-argument `memo`, place both in a single map — Memento splits them automatically.
 
-1. **Cache configuration** - Settings for the cache itself (size, TTL, etc.)
-2. **Mount configuration** - Settings for how a function connects to a cache (key transformation, tags, etc.)
+## Attaching Caches
 
-When using `defmemo` or the 2-argument `memo`, you can mix both in a single map - Memento separates them automatically.
+### `defmemo`
 
-## Basic Usage
-
-### `defmemo` Macro
-
-`defmemo` works just like `defn` - place Memento configuration keys directly in the function's metadata map alongside any standard Clojure metadata. You can also pass a shared `ICache` instance or combine root settings with a cache-only map under `mc/cache`:
+Place Memento settings directly in the function's metadata map alongside standard Clojure metadata:
 
 ```clojure
 (require '[memento.core :as m]
          '[memento.config :as mc])
 
-;; Always-on caching - specify mc/type
-(m/defmemo get-user
-  {mc/type mc/caffeine}
-  [user-id]
-  (db/fetch-user user-id))
-
-;; With additional settings
-(m/defmemo get-user
-  {mc/type mc/caffeine
-   mc/ttl [5 :m]
-   mc/size< 1000}
-  [user-id]
-  (db/fetch-user user-id))
-
-;; For scoped caching - tags only, no mc/type (no caching until scope entered)
-(m/defmemo get-user
-  {mc/tags [:request]}
-  [user-id]
-  (db/fetch-user user-id))
-
-;; With docstring and mixed metadata (cache settings + standard metadata)
+;; Always-on caching
 (m/defmemo get-user
   "Fetches a user by ID."
   {mc/type mc/caffeine
    mc/ttl [5 :m]
-   :private true
-   :added "1.0"}
+   mc/size< 1000
+   :private true}
   [user-id]
   (db/fetch-user user-id))
 
-;; Binding to an existing shared cache or reusable cache-config map via mc/cache
-(m/defmemo get-user
-  {mc/tags [:request]
-   mc/cache user-cache}
+;; Scoped caching only (no caching until with-caches enters :request scope)
+(m/defmemo get-request-user
+  {mc/tags [:request]}
   [user-id]
   (db/fetch-user user-id))
 ```
 
-#### Metadata Configuration
+### Using `mc/cache`
 
-`defmemo`, 1-argument `memo`, and `ns-scan` interpret metadata the same way:
+Keep settings at the metadata root by default. Use `mc/cache` in two cases:
 
-- **With root Memento settings**, `mc/cache` can be an existing cache or a cache-only map.
-  Root settings override the corresponding cache settings or settings in the deprecated
-  `mc/mount` map. Mount-only settings such as `mc/tags` and `mc/seed` inside `mc/cache`
-  are rejected with a message to move them to the root.
-- **With only `mc/cache`**, the legacy form still works: Memento splits the map into
-  mount and cache settings, or accepts a single tag or a vector of tags as shorthand.
-- **With `mc/cache` and an explicit `mc/mount` and no root settings**, the legacy
-  separation still works: `mc/mount` supplies mount settings and `mc/cache` supplies the cache.
+1. **Binding to an existing `ICache` instance** (e.g. a shared cache):
+   ```clojure
+   (m/defmemo get-user
+     {mc/tags [:request]
+      mc/cache shared-user-cache}
+     [user-id]
+     (db/fetch-user user-id))
+   ```
 
-Regular metadata such as `:doc` and `:private` does not count as root Memento settings.
-Options valid at both levels, such as `mc/key-fn` and `mc/ret-fn`, remain valid in a
-cache-only map and configure the cache there.
+2. **Passing a reusable cache map, or setting a dual-purpose option on the cache itself**:
+   Options such as `mc/key-fn`, `mc/ret-fn`, and `mc/ret-ex-fn` apply to the mount when placed at the root. Place them inside `mc/cache` when they should belong to the cache instance instead:
+   ```clojure
+   (m/defmemo get-user
+     {mc/tags [:request :user]
+      mc/key-fn rest                             ; mount-level key-fn (runs first)
+      mc/cache {mc/type mc/caffeine
+                mc/ttl [5 :m]
+                mc/ret-fn cache-level-transform}} ; cache-level ret-fn
+     [db-conn user-id]
+     (db/fetch-user db-conn user-id))
+   ```
 
-### `memo` Function
+Root settings override matching keys in a `mc/cache` map. Mount-only settings (`mc/tags`, `mc/seed`, `mc/id`, `mc/evt-fn`, `mc/key-fn*`, `mc/bind-mode`) belong at the root.
 
-Wrap an existing function or var:
+### `memo`, `create`, and `bind`
 
 ```clojure
-;; Wrap a function
+;; 1-arg memo: reads metadata on fn or Var (same rules as defmemo)
+(m/memo #'get-user)
+
+;; 2-arg memo: combined config map (or tag shorthand)
 (def cached-fn (m/memo (fn [x] (* x x)) {mc/type mc/caffeine mc/size< 100}))
+(m/memo #'get-user :request)             ; shorthand for {mc/tags [:request]}
+(m/memo #'get-user [:request :user])     ; shorthand for {mc/tags [:request :user]}
 
-;; Wrap a var (modifies the var's root binding)
-(defn get-user [user-id] (db/fetch-user user-id))
-(m/memo #'get-user {mc/type mc/caffeine mc/ttl [5 :m]})
+;; 3-arg memo: explicit mount-conf and cache-conf
+(m/memo #'get-user
+        {mc/tags [:user]}
+        {mc/type mc/caffeine mc/ttl [5 :m] mc/size< 100})
+
+;; Explicit cache instance + bind
+(def user-cache (m/create {mc/type mc/caffeine mc/ttl [5 :m] mc/size< 100}))
+(m/bind #'get-user {mc/tags [:user]} user-cache)
 ```
 
-### Separate Cache and Mount Configuration
+Functions and Vars with primitive `long` or `double` type hints cannot be memoized and are rejected.
 
-For advanced control, use 3-argument `memo` or explicit `create` + `bind`:
-
-```clojure
-;; 3-argument memo: fn, mount-conf, cache-conf
-(m/memo #'get-user 
-        {mc/tags [:user]}                            ; mount config
-        {mc/type mc/caffeine mc/ttl [5 :m] mc/size< 100}) ; cache config
-
-;; Or explicitly
-(def my-cache (m/create {mc/type mc/caffeine mc/ttl [5 :m] mc/size< 100}))
-(m/bind #'get-user {mc/tags [:user]} my-cache)
-```
-
-## Cache Configuration Options
-
-These settings control the cache itself. Use vars from `memento.config` (aliased as `mc`).
+## Cache Options (`memento.config`)
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| `mc/type` | Cache implementation: `mc/caffeine`, `mc/lite`, or `mc/none` | `{mc/type mc/caffeine}` |
-| `mc/size<` | Max entries (LRU eviction) | `{mc/size< 1000}` |
-| `mc/ttl` | Time-to-live since creation | `{mc/ttl [5 :m]}` |
-| `mc/fade` | Expiry since last access | `{mc/fade [10 :m]}` |
-| `mc/initial-capacity` | Initial hash table size hint | `{mc/initial-capacity 256}` |
+| `mc/type` | Backend: `mc/caffeine`, `mc/lite`, or `mc/none` | `{mc/type mc/caffeine}` |
+| `mc/size<` | Max entries (adaptive W-TinyLFU eviction) | `{mc/size< 1000}` |
+| `mc/ttl` | Expire after write | `{mc/ttl [5 :m]}` |
+| `mc/fade` | Expire after last read or write | `{mc/fade [10 :m]}` |
+| `mc/initial-capacity` | Initial internal table capacity | `{mc/initial-capacity 256}` |
 
-**Time units:** `:ns`, `:us`, `:ms`, `:s`, `:m`, `:h`, `:d` — or just a number for seconds.
+- **Time units**: `:ns`, `:us`, `:ms`, `:s`, `:m`, `:h`, `:d`, or a plain integer for seconds.
+- **Default type**: Omitting `mc/type` uses `mc/*default-type*` (default `mc/none`, a no-op cache).
+- **`mc/lite`**: Caffeine cache without secondary-index tracking; ignores `m/with-sec-id` and secondary-ID invalidations.
+- **Global properties**:
+  - `mc/enabled?` (JVM property `-Dmemento.enabled=false`): when false, `m/create` always returns `no-cache`.
+  - `mc/reload-guards?` (JVM property `-Dmemento.reloadable=false`): when true (default), cleans up tag registrations when tagged functions are GCed after namespace reloads.
 
-**Note:** If you omit `mc/type`, the function uses a no-op cache (no caching). This is intentional for scoped caching patterns where caching only happens inside `with-caches`. See the [Scoped Caching Guide](scoped-caching.md).
-
-Use `mc/lite` for Caffeine caching without secondary-index support. It ignores secondary IDs added by `m/with-sec-id`, so `m/memo-clear-sec-id!`, `m/start-invalidation!`, and `m/with-invalidation` do not affect its entries.
-
-## Mount Configuration Options
-
-These settings control how a function connects to its cache.
-
-### Mount-level `mc/ttl` and `mc/fade`
-
-Whether these settings affect expiry depends on the backend. [Memento Redis](https://github.com/RokLenarcic/memento-redis#function-bind-expiry) supports a separate expiry policy for each function sharing a cache.
-
-The built-in `mc/caffeine` and `mc/lite` backends take expiry defaults from the **cache configuration**, even when [variable expiry](advanced.md#variable-expiry) is enabled. When `memo` or `defmemo` creates a cache from a combined configuration, it copies `mc/ttl` and `mc/fade` into the cache configuration.
-
-When binding to an existing Caffeine cache, for example with `bind` or an `ICache` instance in `mc/cache`, those options on the mount do not change the shared cache's expiry policy. Set the defaults when creating the shared cache and use `mcc/expiry` for per-entry overrides.
+## Mount Options (`memento.config`)
 
 ### `mc/tags`
 
-Tags for grouping functions. Used for scoped caching and bulk invalidation.
+Group functions for [scoped caching](scoped-caching.md) and [events](advanced.md#events). Accepts a tag or collection of tags:
 
 ```clojure
-{mc/tags [:user]}                    ; Single tag
-{mc/tags [:user :request]}           ; Multiple tags
-
-;; Shorthand syntax (tags only, no other config)
-(m/memo #'get-user :user)            ; Same as {mc/tags [:user]}
-(m/memo #'get-user [:user :request]) ; Same as {mc/tags [:user :request]}
+{mc/tags [:user :request]}
 ```
 
 ### `mc/id`
 
-Identifier for the function's cache entries. This determines which entries "belong" to which function when multiple functions share a cache.
+Partitions a function's entries within a cache. Defaults to:
+- **Vars** (`#'get-user`, `defmemo`): the stringified Var name, so entries survive namespace reloads.
+- **Anonymous functions**: the function instance itself.
 
-**Default behavior:**
-- For vars (`#'get-user`): the var name becomes the ID — entries survive namespace reloads
-- For inline/anonymous functions: the function object itself is the ID — each new function instance gets its own entries
+Set `mc/id` explicitly when anonymous functions should share entries (e.g. `{mc/id :fetcher}` or `{mc/id [:tenant tenant-id]}`), or when using external caches that require stable string/keyword IDs. If you repeatedly clear short-lived anonymous functions in a shared Caffeine cache, see [Clear All Entries for a Function](invalidation.md#clear-all-entries-for-a-function).
 
-**When to set explicitly:**
+### `mc/key-fn` and `mc/key-fn*`
 
-Setting an explicit ID allows entries to be shared across function instances and survive reloads:
-
-```clojure
-;; Without mc/id: each call creates a new function with its own empty cache
-(defn make-fetcher []
-  (m/memo (fn [id] (db/fetch id)) {mc/type mc/caffeine}))
-
-;; With mc/id: all instances share the same cache entries, survives reloads
-(defn make-fetcher []
-  (m/memo (fn [id] (db/fetch id)) {mc/type mc/caffeine mc/id :fetcher}))
-```
-
-You can also incorporate closure data into the ID to create separate entry pools per some parameter:
+Transform arguments into the cache key (`mc/key-fn` receives the argument seq; `mc/key-fn*` receives positional arguments; if both are set, `mc/key-fn` wins). If both mount and cache specify `mc/key-fn`, the mount's `key-fn` runs first.
 
 ```clojure
-;; Each tenant gets its own cache entries
-(defn make-tenant-fetcher [tenant-id]
-  (m/memo (fn [id] (db/fetch tenant-id id)) 
-          {mc/type mc/caffeine mc/id [:tenant-fetcher tenant-id]}))
-```
-
-This works for vars too — nothing prevents you from setting an explicit ID on a var-backed function.
-
-If you repeatedly create and clear anonymous memoized functions in a shared Caffeine cache, see
-[how function clears retain IDs](invalidation.md#clear-all-entries-for-a-function).
-
-### `mc/key-fn`
-
-Transform the argument list into a cache key. Useful when some arguments shouldn't affect caching.
-
-The function receives the arguments as a sequence:
-
-```clojure
-;; Ignore the first argument (e.g., db connection)
+;; Sequence of args
 (m/defmemo get-user
   {mc/type mc/caffeine
-   mc/key-fn rest}  ; Cache key is [user-id], not [db-conn user-id]
+   mc/key-fn rest}
   [db-conn user-id]
   (db/fetch-user db-conn user-id))
 
-;; Extract a specific field from a request
-(m/defmemo get-current-user
-  {mc/type mc/caffeine
-   mc/key-fn #(-> % first :session :user-id)}
-  [request]
-  (db/fetch-user (-> request :session :user-id)))
-```
-
-### `mc/key-fn*`
-
-Like `key-fn`, but receives arguments as separate parameters (like the original function):
-
-```clojure
-(m/defmemo get-user
+;; Positional args
+(m/defmemo get-user-by-req
   {mc/type mc/caffeine
    mc/key-fn* (fn [db-conn user-id] user-id)}
   [db-conn user-id]
@@ -219,172 +142,154 @@ Like `key-fn`, but receives arguments as separate parameters (like the original 
 
 ### `mc/ret-fn`
 
-Transform the return value before caching. Receives `[args value]`.
+Transform the return value before caching: `(fn [args value] transformed)`. Commonly used to attach `m/do-not-cache` or `m/with-sec-id`.
 
-On Caffeine-backed caches, a cache-level `mc/ret-fn` receives the underlying value even when the result already carries secondary IDs or `do-not-cache`, including results from an upstream cache. Secondary IDs from the original and transformed results are combined. If either result is marked `do-not-cache`, the transformed value is not stored.
-
-Common uses:
-- Prevent caching certain values with `m/do-not-cache`
-- Add secondary IDs for invalidation with `m/with-sec-id`
+On Caffeine-backed caches, a cache-level `mc/ret-fn` receives the unwrapped value even if the mount or an upstream cache returned metadata; secondary IDs from both are merged, and `do-not-cache` from either prevents storage.
 
 ```clojure
-;; Don't cache error responses
-(defn no-cache-errors [[user-id] response]
-  (if (>= (:status response) 400)
-    (m/do-not-cache response)
-    response))
-
 (m/defmemo get-user
   {mc/type mc/caffeine
-   mc/ret-fn no-cache-errors}
+   mc/ret-fn (fn [[user-id] resp]
+               (if (>= (:status resp) 400)
+                 (m/do-not-cache resp)
+                 (m/with-sec-id resp [:user user-id])))}
   [user-id]
   (api/fetch-user user-id))
 ```
 
 ### `mc/ret-ex-fn`
 
-Transform exceptions before they are rethrown to both the loading caller and concurrent callers. Receives `[args throwable]` and must return a `Throwable`. (Exceptions are never cached.)
+Transform thrown exceptions before rethrowing to both the loading thread and any waiting callers: `(fn [args throwable] throwable)`. Returning `nil` rethrows the original throwable. Exceptions are never cached.
 
 ```clojure
-;; Attach call context to thrown exceptions
-(defn contextualize-ex [[user-id] ex]
-  (ex-info "Failed to fetch user" {:user-id user-id} ex))
-
 (m/defmemo get-user
   {mc/type mc/caffeine
-   mc/ret-ex-fn contextualize-ex}
+   mc/ret-ex-fn (fn [[user-id] ex]
+                  (ex-info "Failed to fetch user" {:user-id user-id} ex))}
   [user-id]
   (api/fetch-user user-id))
 ```
 
 ### `mc/seed`
 
-Pre-populate the cache with initial entries. Map of `[args] -> value`.
+Preload initial `[args] -> value` entries when binding:
 
 ```clojure
 (m/defmemo get-config
   {mc/type mc/caffeine
    mc/seed {[:database-url] "jdbc:..."
             [:api-key] "secret"}}
-  [key]
-  (load-config key))
+  [k]
+  (load-config k))
 ```
 
 ### `mc/evt-fn`
 
-Event handler for cache events. See [Advanced Features](advanced.md#events) for details.
+Receive events fired via `m/fire-event!`: `(fn [mount-point event] ...)`. See [Events](advanced.md#events).
 
-## Caffeine-Specific Options
+### `mc/bind-mode`
 
-Additional options from `memento.caffeine.config` (aliased as `mcc`).
+Controls what happens when binding a cache to an already-memoized function or Var:
+- `:new` (default) - replaces the old cache binding on the unwrapped function
+- `:keep` - keeps the existing cache binding unchanged
+- `:stack` - wraps the already-memoized function as-is in an outer cache (`do-not-cache` and secondary IDs from the inner function are already unwrapped and do not carry over)
 
-### `mcc/removal-listener`
+### Mount-level `mc/ttl` and `mc/fade`
 
-Callback when entries are evicted. Receives `[id key value cause]`.
+Caffeine caches take `mc/ttl` and `mc/fade` from the **cache** configuration (combined configs copy them to both). Mounting onto an existing shared Caffeine cache does not alter that cache's expiry policy — use [`mcc/expiry`](#variable-expiry) for per-entry expiry. External backends such as [Memento Redis](https://github.com/RokLenarcic/memento-redis#function-bind-expiry) can honor per-mount expiry.
+
+## Caffeine Options (`memento.caffeine.config`)
+
+Require `[memento.caffeine.config :as mcc]`.
+
+### Removal Listener
+
+Invoke `(fn [id key value cause] ...)` when an entry is removed, where `cause` is a `com.github.benmanes.caffeine.cache.RemovalCause` (`EXPLICIT`, `REPLACED`, `COLLECTED`, `EXPIRED`, `SIZE`):
 
 ```clojure
-(require '[memento.caffeine.config :as mcc])
-
-(m/defmemo get-user
+(m/defmemo get-resource
   {mc/type mc/caffeine
    mc/size< 100
    mcc/removal-listener (fn [id key value cause]
-                          (println "Evicted:" key "because" cause))}
-  [user-id]
-  (db/fetch-user user-id))
+                          (println "Removed" id key cause))}
+  [resource-id]
+  (acquire-resource resource-id))
 ```
 
-`cause` is a `com.github.benmanes.caffeine.cache.RemovalCause` enum value (`EXPLICIT`, `REPLACED`, `COLLECTED`, `EXPIRED`, `SIZE`).
+### Weight-Based Eviction
 
-### `mcc/weight<` and `mcc/kv-weight`
-
-Weight-based eviction instead of count-based.
+Evict by total weight instead of entry count using `mcc/weight<` (max weight) and `mcc/kv-weight` (`(fn [id key value] int-weight)`):
 
 ```clojure
-{mcc/weight< 10000000  ; Max total weight
- mcc/kv-weight (fn [id key value] 
-                 (count (str value)))}  ; Weight = string length
-```
-
-### `mcc/soft-values`
-
-Use soft references for cached values. Allows GC to reclaim entries under memory pressure.
-
-```clojure
-{mcc/soft-values true}  ; GC reclaims only under memory pressure
-```
-
-### `mcc/ticker`
-
-Custom time source for testing. Function returning nanoseconds.
-
-```clojure
-{mcc/ticker #(System/nanoTime)}
-```
-
-### `mcc/expiry`
-
-Variable per-entry expiry. See [Advanced Features](advanced.md#variable-expiry).
-
-## Configuration Best Practices
-
-### Create Reusable Configurations
-
-```clojure
-(ns myapp.cache
-  (:require [memento.config :as mc]))
-
-(def short-ttl
+(m/defmemo get-document
   {mc/type mc/caffeine
-   mc/ttl [1 :m]
-   mc/size< 1000})
+   mcc/weight< 100000000
+   mcc/kv-weight (fn [_id _key doc] (count (:content doc)))}
+  [doc-id]
+  (db/fetch-document doc-id))
+```
 
+### Soft Values
+
+Wrap cached values in soft references so the GC can reclaim them under memory pressure (bounded `mc/size<` is usually more predictable):
+
+```clojure
+{mc/type mc/caffeine
+ mcc/soft-values true}
+```
+
+### Custom Ticker
+
+Supply a zero-arg nanosecond clock `(fn [] long-nanos)` for deterministic testing or coarse-grained request timestamps:
+
+```clojure
+{mc/type mc/caffeine
+ mc/ttl [5 :s]
+ mcc/ticker #(System/nanoTime)}
+```
+
+### Variable Expiry
+
+Use `mcc/expiry` (with a `memento.caffeine.Expiry` implementation or `mcc/meta-expiry`) to compute TTL/fade per entry. See [Variable Expiry](advanced.md#variable-expiry).
+
+## Sharing & Reusing Configuration
+
+### Reusable Cache Profiles
+
+```clojure
 (def long-ttl
   {mc/type mc/caffeine
    mc/ttl [1 :h]
    mc/size< 10000})
 
-(defn request-scoped [& tags]
-  {mc/tags (into [:request] tags)})
-```
-
-Then use them:
-
-```clojure
 (m/defmemo get-user
-  {mc/cache cache/long-ttl
+  {mc/cache long-ttl
    mc/tags [:request :user]}
   [user-id]
-  ...)
+  (db/fetch-user user-id))
 ```
 
 ### Sharing Caches Across Functions
 
-One cache can back multiple functions. This is useful for shared size limits:
+Multiple functions can share a single `ICache` instance and its eviction budget:
 
 ```clojure
-;; Both functions share the same 10,000 entry limit
 (def user-cache (m/create {mc/type mc/caffeine mc/size< 10000}))
 
-(m/bind #'get-user {} user-cache)
-(m/bind #'get-user-preferences {} user-cache)
+(m/defmemo get-user {mc/cache user-cache} [id] (db/fetch-user id))
+(m/defmemo get-prefs {mc/cache user-cache} [id] (db/fetch-prefs id))
 ```
 
 ## Utility Functions
 
 ```clojure
-;; Check if a function is memoized
-(m/memoized? get-user)  ; => true
-
-;; Get the original unwrapped function
-(m/memo-unwrap get-user)
-
-;; Get cache contents as a map
-(m/as-map get-user)  ; => {[1] {:id 1 :name "Alice"}, ...}
-
-;; Get the underlying cache instance
-(m/active-cache get-user)
-
-;; Get tags for a memoized function
-(m/tags get-user)  ; => [:user :request]
+(m/memoized? get-user)                 ; => true
+(m/memo-unwrap get-user)               ; => original uncached fn
+(m/as-map get-user)                    ; => {[1] {:id 1 :name "Alice"}}
+(m/active-cache get-user)              ; => active ICache (respects with-caches)
+(m/none-cache? (m/active-cache f))     ; => true if backed by no-cache
+(m/tags get-user)                      ; => [:request :user]
+(m/mounts-by-tag :request)             ; => set of IMountPoint instances
+(m/caches-by-tag :request)             ; => vector of distinct active caches
+(m/if-cached [u (get-user 1)] u :miss) ; => probe cache without loading
 ```

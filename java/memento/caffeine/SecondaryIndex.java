@@ -6,6 +6,7 @@ import clojure.lang.Util;
 import memento.base.EntryMeta;
 import memento.base.InvalidationTimeline;
 
+import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.util.Set;
@@ -78,7 +79,7 @@ public final class SecondaryIndex {
             if (entries != null) {
                 for (IndexEntry pointer : entries) {
                     CaffeineCache_ cache = pointer.cache.get();
-                    IndexedCacheEntry entry = pointer.entry.get();
+                    IndexedCacheEntry entry = pointer.get();
                     if (cache != null && entry != null) {
                         cache.invalidateIndexed(entry.getKey(), entry.getWriteEpoch());
                     }
@@ -116,19 +117,18 @@ public final class SecondaryIndex {
         }
     }
 
-    private final class IndexEntry {
+    private final class IndexEntry extends WeakReference<IndexedCacheEntry> {
         private final EquivKey id;
         private final Set<IndexEntry> home;
         private final WeakReference<CaffeineCache_> cache;
-        private final WeakReference<IndexedCacheEntry> entry;
         private final int hash;
 
         private IndexEntry(EquivKey id, Set<IndexEntry> home, CaffeineCache_ cache, IndexedCacheEntry entry,
                            ReferenceQueue<Object> queue) {
+            super(entry, queue);
             this.id = id;
             this.home = home;
-            this.cache = tracked(cache, queue, this);
-            this.entry = tracked(entry, queue, this);
+            this.cache = new CacheReference(cache, queue, this);
             this.hash = 31 * System.identityHashCode(cache) + System.identityHashCode(entry);
         }
 
@@ -155,31 +155,20 @@ public final class SecondaryIndex {
             }
             IndexEntry that = (IndexEntry) other;
             CaffeineCache_ liveCache = cache.get();
-            IndexedCacheEntry liveEntry = entry.get();
+            IndexedCacheEntry liveEntry = get();
             return liveCache != null && liveCache == that.cache.get()
-                   && liveEntry != null && liveEntry == that.entry.get();
+                    && liveEntry != null && liveEntry == that.get();
         }
     }
 
     private static volatile boolean cleanerStarted;
 
-    private static <T> WeakReference<T> tracked(T value, ReferenceQueue<Object> queue, IndexEntry owner) {
-        if (queue == null) {
-            return new WeakReference<>(value);
-        }
-        return new TrackedReference<>(value, queue, owner);
-    }
-
-    private static final class TrackedReference<T> extends WeakReference<T> {
+    private static final class CacheReference extends WeakReference<CaffeineCache_> {
         private final IndexEntry owner;
 
-        private TrackedReference(T value, ReferenceQueue<Object> queue, IndexEntry owner) {
+        private CacheReference(CaffeineCache_ value, ReferenceQueue<Object> queue, IndexEntry owner) {
             super(value, queue);
             this.owner = owner;
-        }
-
-        private void delete() {
-            owner.delete();
         }
     }
 
@@ -199,7 +188,11 @@ public final class SecondaryIndex {
     private void clean() {
         while (true) {
             try {
-                ((TrackedReference<?>) evicted.remove()).delete();
+                Reference<?> reference = evicted.remove();
+                IndexEntry entry = reference instanceof IndexEntry
+                        ? (IndexEntry) reference
+                        : ((CacheReference) reference).owner;
+                entry.delete();
             } catch (InterruptedException ignored) {
                 // Keep the process-wide cleaner alive.
             } catch (Throwable ignored) {

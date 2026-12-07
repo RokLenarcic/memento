@@ -289,9 +289,18 @@
                           (m/with-invalidation [[:with-invalidation 1]]
                             (throw (ex-info "write failed" {})))))
     (is (= 1 (count (b/as-map cache)))))
+  (testing "accepts seqable IDs and treats a leading map as part of the body"
+    (let [id ::array-id
+          f (m/memo #(m/with-sec-id :cached id) inf)]
+      (f)
+      (is (= [:updated {}]
+             [(m/with-invalidation (object-array [id])
+                {:pre [false]}
+                :updated)
+              (m/as-map f)]))))
   (testing "cleanup throwing the same exception preserves the original exception"
     (let [failure (ex-info "write failed" {})]
-      (with-redefs [m/start-invalidation! (fn [& _] (fn [_] (throw failure)))]
+      (with-redefs [b/start-secondary-invalidation-all! (fn [_] (fn [_] (throw failure)))]
         (is (identical? failure
                         (try
                           (m/with-invalidation [::same-failure] (throw failure))
@@ -442,23 +451,7 @@
               :b-cleared (m/as-map b)
               :b-reload (b)
               :b-map (m/as-map b)}))))
-  (testing "segment invalidation during load does not store stale result"
-    (let [started (promise)
-          release? (atom false)
-          a (atom 0)
-          c (m/memo (fn []
-                      (deliver started true)
-                      (while (not @release?)
-                        (Thread/onSpinWait))
-                      (swap! a inc))
-                    inf)
-          load (future (c))]
-      @started
-      (m/memo-clear! c)
-      (reset! release? true)
-      (is (= {:result 2 :map {nil 2}}
-             {:result @load :map (m/as-map c)}))))
-  (testing "direct invalidation rejects and retries an active load"
+  (testing "segment invalidation retries an active load and stores only the retried result"
     (let [started (promise)
           release? (atom false)
           calls (atom 0)
@@ -474,8 +467,8 @@
       @started
       (m/memo-clear! c)
       (reset! release? true)
-      (is (= {:result 2 :calls 2}
-             {:result @load :calls @calls}))))
+      (is (= [2 2 {nil 2}]
+             [@load @calls (m/as-map c)]))))
   (testing "secondary invalidation rejects and retries an active load"
     (let [started (promise)
           release? (atom false)

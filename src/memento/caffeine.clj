@@ -15,11 +15,8 @@
   ([conf ttl fade ^Expiry cache-expiry]
    (let [ttl-default (some-> ttl (Durations/nanos))
          read-default (some-> fade (Durations/nanos))
-         write-default (cond
-                         (and ttl-default read-default) (Math/min (long ttl-default) (long read-default))
-                         ttl-default (long ttl-default)
-                         read-default (long read-default)
-                         :else Long/MAX_VALUE)]
+         write-default (Math/min (long (or ttl-default Long/MAX_VALUE))
+                                 (long (or read-default Long/MAX_VALUE)))]
      (reify com.github.benmanes.caffeine.cache.Expiry
        (expireAfterCreate [this k v current-time]
          (if (instance? SpecialPromise v)
@@ -30,11 +27,10 @@
            Long/MAX_VALUE
            (let [args (.getArgs ^CacheKey k)
                  val (b/unwrap-meta v)]
-             (if-let [ret (.ttl cache-expiry conf args val)]
+             (if-let [ret (or (.ttl cache-expiry conf args val)
+                              (.fade cache-expiry conf args val))]
                (Durations/nanos ret)
-               (if-let [ret (.fade cache-expiry conf args val)]
-                 (Durations/nanos ret)
-                 write-default)))))
+               write-default))))
        (expireAfterRead [this k v current-time current-duration]
          (if (instance? SpecialPromise v)
            current-duration
@@ -76,22 +72,10 @@
     ticker (.ticker (reify Ticker (read [_] (long (ticker)))))))
 
 (defmethod b/new-cache :memento.core/caffeine [conf]
-  (CaffeineCache_.
-    conf
-    (conf->builder conf)
-    (:memento.core/key-fn conf)
-    (:memento.core/ret-fn conf)
-    (:memento.core/ret-ex-fn conf)
-    true))
+  (CaffeineCache_. conf (conf->builder conf) true))
 
 (defmethod b/new-cache :memento.core/lite [conf]
-  (CaffeineCache_.
-    conf
-    (conf->builder conf)
-    (:memento.core/key-fn conf)
-    (:memento.core/ret-fn conf)
-    (:memento.core/ret-ex-fn conf)
-    false))
+  (CaffeineCache_. conf (conf->builder conf) false))
 
 (defmethod b/start-secondary-invalidation! :memento.core/caffeine [_ sec-ids]
   (.startInvalidation SecondaryIndex/INSTANCE sec-ids))

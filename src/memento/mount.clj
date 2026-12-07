@@ -5,11 +5,13 @@
   (:require [memento.base :as base]
             [memento.config :as config])
   (:import (clojure.lang AFn IFn MultiFn RestFn)
-           (memento.base EntryMeta ICache Segment)
+           (java.lang.ref Cleaner)
+           (memento.base ICache Segment)
            (memento.mount Cached CachedFn CachedMultiFn IMountPoint)))
 
 (def ^:dynamic *caches* "Contains thread-local map of mount point to scoped cache override, or nil." nil)
 (def tags "Map tag to mount-point" (atom {}))
+(def ^:private cleaner (delay (Cleaner/create)))
 
 (derive ::conf ::config/conf)
 (derive config/bind-mode ::conf)
@@ -38,17 +40,11 @@
              {}
              index))
 
-(defrecord UntaggedMountPoint [^ICache cache ^Segment segment evt-handler]
+(deftype UntaggedMountPoint [^ICache cache ^Segment segment evt-handler]
   IMountPoint
-  (asMap [this] (.asMap cache segment))
-  (cached [this args] (EntryMeta/unwrap (.cached cache segment (seq args))))
-  (ifCached [this args] (EntryMeta/unwrap (.ifCached cache segment (seq args))))
   (getTags [this] [])
   (handleEvent [this evt] (evt-handler this evt))
-  (invalidate [this args] (.invalidate cache segment (seq args)))
-  (invalidateAll [this] (.invalidate cache segment))
   (mountedCache [this] cache)
-  (addEntries [this args-to-vals] (.addEntries cache segment args-to-vals))
   (segment [this] segment))
 
 (deftype TaggedMountPoint [tags ^Segment segment evt-handler ^clojure.lang.Atom root-cache-atom]
@@ -57,15 +53,8 @@
     (if-let [overrides *caches*]
       (get overrides this @root-cache-atom)
       @root-cache-atom))
-  (asMap [this] (.asMap ^ICache (.mountedCache this) segment))
-  (cached [this args] (EntryMeta/unwrap (.cached ^ICache (.mountedCache this) segment (seq args))))
-  (ifCached [this args] (EntryMeta/unwrap (.ifCached ^ICache (.mountedCache this) segment (seq args))))
   (getTags [this] tags)
   (handleEvent [this evt] (evt-handler this evt))
-  (invalidate [this args] (.invalidate ^ICache (.mountedCache this) segment (seq args)))
-  (invalidateAll [this] (.invalidate ^ICache (.mountedCache this) segment))
-  (addEntries [this args-to-vals]
-    (.addEntries ^ICache (.mountedCache this) segment args-to-vals))
   (segment [this] segment))
 
 (deftype TagsUnloader [^TaggedMountPoint cache-mount]
@@ -214,8 +203,13 @@
 
 (def prim-tags "Type hints that produce primitive invoke interfaces." '#{long double})
 
+(defn- prim-tag? [tag]
+  (or (contains? prim-tags tag)
+      (identical? tag long)
+      (identical? tag double)))
+
 (defn- params-prim-hinted? [params]
-  (let [prim? #(contains? prim-tags (:tag (meta %)))]
+  (let [prim? #(prim-tag? (:tag (meta %)))]
     (and (vector? params)
          (or (prim? params)
              (some #(and (symbol? %) (prim? %)) params)))))
@@ -238,9 +232,7 @@
          arglists (:arglists var-meta)
          arglists (if (and (seq? arglists) (= 'quote (first arglists))) (second arglists) arglists)]
      (boolean
-       (or (contains? prim-tags tag)
-           (identical? tag long)
-           (identical? tag double)
+       (or (prim-tag? tag)
            (some params-prim-hinted? arglists)
            (some params-prim-hinted? (init-fn-arglists init-form)))))))
 
@@ -267,8 +259,9 @@
                                      :keep (.getMp ^Cached fn-or-var)
                                      (:none :stack) (create-mount fn-or-var cache mount-conf))
           reload-guard (when (and config/reload-guards? (instance? TaggedMountPoint cache-mount) (not= :keep stacking))
-                         (doto (Object.)
-                           (IMountPoint/register (->TagsUnloader cache-mount))))
+                         (let [guard (Object.)]
+                           (.register ^Cleaner @cleaner guard (->TagsUnloader cache-mount))
+                           guard))
           f (case stacking
               :keep fn-or-var
               (:new :stack) (constructor reload-guard cache-mount (meta fn-or-var) (.getOriginalFn ^Cached fn-or-var))

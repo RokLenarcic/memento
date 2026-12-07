@@ -23,11 +23,7 @@ move its mount settings to the root when updating your configuration.
   ...)
 ```
 
-Adding any root Memento setting makes a nested `mc/cache` map cache-only. Move
-mount-only settings such as `mc/tags` and `mc/seed` out of that map when migrating.
-Move legacy mount callbacks such as `mc/key-fn` and `mc/ret-fn` to the root too if
-they were previously in a combined `mc/cache` map. See [Metadata Configuration](doc/configuration.md#metadata-configuration)
-for the precedence rules.
+Adding any root Memento setting makes a nested `mc/cache` map cache-only (root settings override matching keys in `mc/cache` or `mc/mount`). Move mount-only settings such as `mc/tags` and `mc/seed` out of `mc/cache`, and move mount callbacks such as `mc/key-fn` and `mc/ret-fn` to the root unless they are intended as cache-level callbacks. See [Using `mc/cache`](doc/configuration.md#using-mccache).
 
 ## Unreleased Breaking Changes
 
@@ -67,12 +63,10 @@ Prefer `with-invalidation` when the invalidation surrounds a write:
   (db/update-user! user-id changes))
 ```
 
-Concurrent calls whose results carry a locked-out secondary ID block until the write finishes,
-then load fresh data. Do not call such a memoized function from inside its own
-`with-invalidation` body; after one minute Memento throws `IllegalStateException` describing the
-likely self-lockout.
-If you use `start-invalidation!` directly, always call the returned completion function, including
-on failure. Otherwise affected callers time out after one minute with an explanatory exception.
+Concurrent calls for locked-out secondary IDs wait until the write finishes, so never call a
+memoized function returning those IDs from inside its own `with-invalidation` block, and always
+invoke the completion function when calling `start-invalidation!` directly. See
+[Invalidation Around a Write](doc/invalidation.md#invalidation-around-a-write).
 
 ## Migrating to Version 2.0
 

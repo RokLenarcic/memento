@@ -43,6 +43,7 @@ memento/
 │   │   └── Durations.java
 │   ├── mount/             # Mount point implementations
 │   │   ├── IMountPoint.java
+│   │   ├── DelegatingMountPoint.java
 │   │   ├── Cached.java    # Marker interface for cached fns
 │   │   ├── CachedFn.java
 │   │   └── CachedMultiFn.java
@@ -53,10 +54,7 @@ memento/
 │   │   ├── SecondaryIndex.java
 │   │   └── SpecialPromise.java
 │   └── multi/             # Multi-cache implementations
-│       ├── MultiCache.java
-│       ├── TieredCache.java
-│       ├── ConsultingCache.java
-│       └── DaisyChainCache.java
+│       └── MultiCache.java
 │
 ├── test/memento/          # Test files
 │   ├── caffeine_test.clj  # Cache builder, storage, and eviction
@@ -111,7 +109,7 @@ memento/
 | `memento.core` | Public API - all user-facing functions |
 | `memento.base` | Core abstractions, `ICache` wrapper fns, `no-cache`, `new-cache` multimethod |
 | `memento.config` | Configuration key constants and time units |
-| `memento.mount` | `TaggedMountPoint` deftype and `UntaggedMountPoint` record, tag management |
+| `memento.mount` | `TaggedMountPoint` and `UntaggedMountPoint` types, tag management |
 | `memento.caffeine` | Caffeine builder, `new-cache` / invalidation multimethods, and serialization helpers |
 | `memento.multi` | Registers tiered/consulting/daisy cache types |
 | `memento.ns-scan` | Auto-attach caches to annotated vars |

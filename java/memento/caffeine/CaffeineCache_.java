@@ -14,6 +14,10 @@ import java.util.function.Predicate;
 
 public class CaffeineCache_ implements ICache {
 
+    private static final Keyword KEY_FN = Keyword.intern("memento.core", "key-fn");
+    private static final Keyword RET_FN = Keyword.intern("memento.core", "ret-fn");
+    private static final Keyword RET_EX_FN = Keyword.intern("memento.core", "ret-ex-fn");
+
     private static final Object RETRY_LOAD = new Object();
 
     // Returning the current value from Caffeine's compute can reset its expiry.
@@ -113,13 +117,13 @@ public class CaffeineCache_ implements ICache {
         this(PersistentHashMap.EMPTY, builder, keyFn, retFn, retExFn, true);
     }
 
-    public CaffeineCache_(Caffeine<Object, Object> builder, final IFn keyFn, final IFn retFn, final IFn retExFn,
-                          boolean secondaryIndex) {
-        this(PersistentHashMap.EMPTY, builder, keyFn, retFn, retExFn, secondaryIndex);
+    public CaffeineCache_(IPersistentMap conf, Caffeine<Object, Object> builder, boolean secondaryIndex) {
+        this(conf, builder, (IFn) RT.get(conf, KEY_FN), (IFn) RT.get(conf, RET_FN),
+                (IFn) RT.get(conf, RET_EX_FN), secondaryIndex);
     }
 
-    public CaffeineCache_(IPersistentMap conf, Caffeine<Object, Object> builder, final IFn keyFn, final IFn retFn,
-                          final IFn retExFn, boolean secondaryIndex) {
+    private CaffeineCache_(IPersistentMap conf, Caffeine<Object, Object> builder, IFn keyFn, IFn retFn,
+                           IFn retExFn, boolean secondaryIndex) {
         this.conf = conf == null ? PersistentHashMap.EMPTY : conf;
         this.keyFn = keyFn == null ?
                 (segment, args) -> new CacheKey(segment.getId(), segment.getIdHash(), segment.getKeyFn().invoke(args)) :
@@ -159,21 +163,7 @@ public class CaffeineCache_ implements ICache {
             return retFn.invoke(args, result);
         }
         EntryMeta original = (EntryMeta) result;
-        Object transformed = retFn.invoke(args, original.getV());
-        if (!(transformed instanceof EntryMeta)) {
-            return EntryMeta.of(transformed, original.isNoCache(), original.getSecIds());
-        }
-        EntryMeta metadata = (EntryMeta) transformed;
-        IPersistentSet ids = metadata.getSecIds();
-        if (!metadata.hasSecIds()) {
-            ids = original.getSecIds();
-        } else if (original.hasSecIds()) {
-            ids = ids instanceof PersistentHashSet ? ids : PersistentHashSet.create(ids.seq());
-            for (ISeq remaining = original.getSecIds().seq(); remaining != null; remaining = remaining.next()) {
-                ids = (IPersistentSet) ids.cons(remaining.first());
-            }
-        }
-        return EntryMeta.of(metadata.getV(), original.isNoCache() || metadata.isNoCache(), ids);
+        return EntryMeta.merge(original, retFn.invoke(args, original.getV()));
     }
 
     @Override

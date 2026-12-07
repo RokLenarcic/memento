@@ -13,12 +13,7 @@
   "Wrap a function result value in a wrapper that tells the Cache not to
   cache this particular value."
   [v]
-  (if (instance? EntryMeta v)
-    (let [^EntryMeta em v]
-      (if (.isNoCache em)
-        em
-        (EntryMeta/of (.getV em) true (.getSecIds em))))
-    (EntryMeta/of v true nil)))
+  (EntryMeta/doNotCache v))
 
 (defn with-sec-id
   "Wrap a function result value with an additional secondary ID.
@@ -26,10 +21,7 @@
    A value may have multiple secondary IDs. This information is later used by
    memo-clear-sec-id! and start-invalidation!."
   [v sec-id]
-  (if (instance? EntryMeta v)
-    (let [^EntryMeta em v]
-      (EntryMeta/of (.getV em) (.isNoCache em) (conj (.getSecIds em) sec-id)))
-    (EntryMeta/of v false #{sec-id})))
+  (EntryMeta/withSecId v sec-id))
 
 (defn create
   "Create a cache.
@@ -247,18 +239,7 @@
      (m/with-invalidation [[:user user-id]]
        (db/update-user! user-id changes))"
   [sec-ids & body]
-  `(let [finish# (apply start-invalidation! ~sec-ids)]
-     (let [result# (try
-                     (do ~@body)
-                     (catch Throwable t#
-                       (try
-                         (finish# false)
-                         (catch Throwable cleanup#
-                           (when-not (identical? t# cleanup#)
-                             (.addSuppressed t# cleanup#))))
-                       (throw t#)))]
-       (finish# true)
-       result#)))
+  `(base/run-with-invalidation ~sec-ids (fn [] (do ~@body))))
 
 (defn update-tag-caches!
   "For each memoized function with the specified tag, set the Cache used by the fn to (cache-fn current-cache).

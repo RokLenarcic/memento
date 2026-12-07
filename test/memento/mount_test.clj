@@ -276,16 +276,15 @@
         (swap! access-count inc)
         (str x " is even"))
       (is (thrown? Exception (odd-even 1)))
-      (is (= "2 is even" (odd-even 2)) )
-      (is (some? (get-method odd-even false)))
-      (is (nil? (get-method odd-even true))))
+      (is (= ["2 is even" true nil]
+             [(odd-even 2) (some? (get-method odd-even false)) (get-method odd-even true)])))
     (testing "Is cached"
-      (odd-even 2)
-      (odd-even 2)
-      (odd-even 2)
-      (is (= 1 @access-count))
-      (is (= orig-multi-fn (core/memo-unwrap odd-even)))
-      (is (= true (core/memoized? odd-even))))))
+      (is (= {:results ["2 is even" "2 is even" "2 is even"]
+              :calls 1 :original orig-multi-fn :memoized true}
+             {:results (mapv odd-even [2 2 2])
+              :calls @access-count
+              :original (core/memo-unwrap odd-even)
+              :memoized (core/memoized? odd-even)})))))
 
 (deftest empty-argument-sequence-test
   (doseq [multimethod? [false true]

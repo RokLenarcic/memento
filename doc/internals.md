@@ -1,422 +1,125 @@
 # Internals
 
-This document describes Memento's internal architecture. It's intended for contributors and those who want to understand how the library works under the hood.
+This document describes Memento's internal architecture for contributors and cache backend implementors.
 
 ## Architecture Overview
 
-Memento has a layered architecture:
-
 ```
 ┌─────────────────────────────────────────┐
-│           memento.core (API)            │  ← User-facing functions
+│           memento.core (API)            │  ← User-facing functions & macros
 ├─────────────────────────────────────────┤
-│  memento.mount (MountPoint)             │  ← Function ↔ Cache binding
+│  memento.mount (MountPoint)             │  ← Function ↔ Cache binding & scopes
 ├─────────────────────────────────────────┤
-│  memento.caffeine (CaffeineCache)       │  ← Cache implementation
+│  memento.caffeine / memento.multi       │  ← Built-in cache backends
 ├─────────────────────────────────────────┤
-│  Java classes (performance-critical)    │  ← Low-level operations
+│  Java classes (performance-critical)    │  ← Low-level call path & coordination
 └─────────────────────────────────────────┘
 ```
 
-## Key Concepts
+## Core Abstractions
 
-### Cache vs MountPoint
-
-**Cache** (`ICache`): Stores key-value pairs. One cache can serve multiple functions.
-
-**MountPoint** (`IMountPoint`): Connects a function to a cache. Contains:
-- Reference to the cache (direct or via tag lookup)
-- Segment information (function metadata)
-- Event handler
-
-This separation enables:
-1. Shared size limits across functions (one cache, multiple mount points)
-2. Dynamic cache replacement via tags (mount point looks up cache at runtime)
-
-### Segment
-
-A `Segment` contains metadata about a memoized function binding:
-
-```java
-public class Segment {
-    private final IFn f;               // Original function
-    private final IFn keyFn;           // Key transformation function
-    private final Object id;           // Identifier (typically var name)
-    private final IPersistentMap conf; // Mount configuration
-    // Accessed via getF(), getKeyFn(), getId(), getConf()
-}
-```
-
-### CacheKey
-
-Cache entries are keyed by `CacheKey`, which combines the segment ID with transformed arguments:
-
-```java
-public class CacheKey {
-    public final Object id;   // Segment identifier
-    public final Object args; // Transformed function arguments
-}
-```
-
-This allows multiple functions to share a cache while keeping their entries separate.
+- **Cache (`ICache`)**: Stores entries keyed by `CacheKey(segmentId, transformedArgs)`. One cache can back multiple functions, sharing eviction budgets.
+- **MountPoint (`IMountPoint`)**: Binds a function to a cache (`UntaggedMountPoint` directly, or `TaggedMountPoint` with `*caches*` thread-local scope overrides and an atom-backed root cache).
+- **Segment**: Holds `f` (original function wrapped with mount `ret-fn`/`ret-ex-fn`), `keyFn`, `id` (defaults to Var name or fn object), `idHash`, and mount `conf`.
+- **EntryMeta / CacheEntry**: `EntryMeta` wraps return values annotated with `do-not-cache` or `with-sec-id`. Stored cache entries use `CacheEntry` (or `IndexedCacheEntry`, which retains its `CacheKey` alongside a `writeEpoch`). `ICache.cached` and `ifCached` preserve `EntryMeta` across multi-cache tiers; mount points unwrap at the function boundary.
 
 ## Java vs Clojure Split
 
-Performance-critical code is implemented in Java to:
-1. **Reduce stack depth** for cached calls
-2. **Minimize allocation** in hot paths
-3. **Enable efficient concurrency primitives**
+Hot-path invocation and concurrency primitives live in Java to minimize allocation and stack depth (reducing a recursive cached miss from 11 intermediate frames to 4: `CachedFn.invoke` → `CaffeineCache_.cached` → `AFn.applyToHelper` → `myfn.invoke`). Clojure handles the public API, configuration parsing, and backend multimethod dispatch.
 
-### Before Java Optimization (v1.0)
-```
-myns$myfn.invoke
-clojure.lang.AFn.applyToHelper
-clojure.lang.AFn.applyTo
-clojure.core$apply.invokeStatic
-clojure.core$apply.invoke
-memento.caffeine.CaffeineCache$fn__2536.invoke
-memento.caffeine.CaffeineCache.cached
-memento.mount.UntaggedMountPoint.cached
-memento.mount$bind$fn__2432.doInvoke
-clojure.lang.RestFn.applyTo
-clojure.lang.AFunction$1.doInvoke
-clojure.lang.RestFn.invoke
-```
+### Java Packages
 
-### After Java Optimization
-```
-myns$myfn.invoke
-clojure.lang.AFn.applyToHelper
-memento.caffeine.CaffeineCache_.cached
-memento.mount.CachedFn.invoke
-```
-
-From 11 stack frames down to 3.
-
-## Java Classes
-
-### `memento.base`
-
-- **`ICache`**: Core cache interface with methods like `cached`, `invalidate`, `addEntries`
-- **`Segment`**: Function binding metadata
-- **`CacheKey`**: Composite key (id + args)
-- **`EntryMeta`**: Wrapper for cached values with metadata (secondary IDs, no-cache flag)
-- **`InvalidationTimeline`**: Reusable operation/invalidation coordination
-- **`Durations`**: Time unit conversions
-
-### `memento.mount`
-
-- **`IMountPoint`**: Interface for mount points
-- **`Cached`**: Marker interface for memoized functions
-- **`CachedFn`**: IFn implementation that delegates to mount point
-- **`CachedMultiFn`**: MultiFn wrapper for memoized multimethods
-
-### `memento.caffeine`
-
-- **`CaffeineCache_`**: Core Caffeine `ICache` implementation
-- **`SecondaryIndex`**: Maps secondary IDs to cache keys and coordinates Caffeine invalidation epochs
-- **`Expiry`**: Interface for variable per-entry expiry
-- **`SpecialPromise`**: Promise that tracks invalidation state during loads
-
-### `memento.multi`
-
-- **`MultiCache`**: Base class for tiered caches
-- **`TieredCache`**: Both caches updated on miss
-- **`ConsultingCache`**: Only local updated on miss
-- **`DaisyChainCache`**: Local never updated
+- **`memento.base`**: `ICache`, `Segment`, `CacheKey`, `EntryMeta`, `CacheEntry`, `InvalidationClock`, `InvalidationTimeline`, `Durations`
+- **`memento.mount`**: `IMountPoint`, `DelegatingMountPoint`, `Cached`, `CachedFn`, `CachedMultiFn`
+- **`memento.caffeine`**: `CaffeineCache_`, `SecondaryIndex`, `IndexedCacheEntry`, `SpecialPromise`, `Expiry`
+- **`memento.multi`**: `MultiCache` (tiered, consulting, and daisy strategies)
 
 ## Concurrency Handling
 
-### Single Load Per Key
+### Single-Flight Loads and Promise CAS
 
-Caffeine ensures only one load happens per key. If multiple threads request the same uncached key simultaneously:
-1. First thread starts the load
-2. Other threads wait on the in-flight `SpecialPromise`
-3. When load completes, all threads get the result
+On a miss, `CaffeineCache_` installs a `SpecialPromise` via `delegate.get(key, promiseFactory)`. The creator thread claims the load; concurrent callers wait on the promise's `CountDownLatch` (recursive same-thread calls throw `StackOverflowError`).
 
-### Invalidation During Load
+`SpecialPromise.result` transitions through an `AtomicReferenceFieldUpdater`:
+- **`deliver`**: CAS from `null` to the result (or `NIL` sentinel) if no clear or secondary-ID invalidation overlapped the load.
+- **`deliverException`**: CAS from any non-`absent` value to `AltResult(Throwable)`.
+- **`invalidate`**: unconditional volatile write of `EntryMeta.absent`; interrupts the loader thread once via `STATE` CAS (`AVAILABLE -> INTERRUPTING`) and releases the retained timeline node.
+- **`reject`**: unconditional volatile write of `EntryMeta.absent` (optionally recording `rejectedLockoutIds`) when post-`deliver` validation or map replacement fails, ensuring joiners retry instead of observing a discarded value.
 
-If a key is invalidated while being loaded:
+### Segment and Whole-Cache Clears
 
-1. **For single-key invalidation**: The `SpecialPromise` is marked invalid
-2. Load completes but result is discarded
-3. Cache retries the load with fresh data
+Each `CaffeineCache_` tracks monotonic `InvalidationClock` epochs for whole-cache clears and per-segment clears (a whole-cache clear drops older segment epochs). Direct clears remove and `invalidate()` resident `SpecialPromise` entries, while epoch checks reject stale loads even if policy eviction already removed their promise from the map.
 
-### Secondary-Index Invalidation
+### Secondary-Index Invalidation and Lockouts
 
-Secondary-index invalidation is more complex because:
-- Multiple keys may be affected
-- Ongoing loads may produce stale data
-- We need atomicity across multiple operations
+`memento.core/start-invalidation!` runs a two-phase lifecycle across all registered backends (`start-secondary-invalidation!` on every backend first, then `finalize-invalidation!` with `invalidate?` boolean). `memo-clear-sec-id!` runs both phases immediately; `with-invalidation` wraps a write and finalizes with `false` if the body throws.
 
-#### Invalidation Sequence
+For Caffeine, `SecondaryIndex.INSTANCE` combines:
+1. **A JVM-wide weak index**:
+   ```
+   EquivKey(sec-id) -> Set<IndexEntry(WeakRef<CaffeineCache_>, WeakRef<IndexedCacheEntry>)>
+   ```
+   A daemon `ReferenceQueue` cleaner removes collected entries. `invalidateIndexed(key, epoch)` removes a resident `CacheEntry` or `SpecialPromise` only when its epoch matches `indexedEpoch`, so stale pointers never evict newer loads.
+2. **A lock-free `InvalidationTimeline`**:
+   - Forward-linked chain of transition nodes; appends are serialized on `appendLock`, reads are lock-free. Each node stores active invalidation counts per ID (`activeIds`) and IDs started at that transition (`startedIds`).
+   - Loads capture `tail` (`startOperation()`) in `SpecialPromise` before running `f`.
+   - During publication, `publishLoad` registers `IndexedCacheEntry` in `SecondaryIndex` *before* calling `promise.deliver`, then replaces the promise in the map. `deliver` checks `timeline.invalidated(start, secIds)` to catch lockouts that were active at load start or began (even if already ended) during the load. Failed publications clean up their prospective index entries.
 
-1. Invoke every backend's lightweight `start-secondary-invalidation!` method.
-2. Invoke every backend's `finalize-invalidation!` method, passing start state and
-   whether matching entries should be invalidated.
+#### Waiting Out an Active Lockout
 
-Secondary-index invalidation is backend-owned and does not enumerate mount points. The
-Caffeine backend uses one JVM-wide index containing weak references to caches and indexed
-entries, plus a local invalidation timeline. Each indexed entry retains its lookup key even if
-Caffeine kept an equivalent key object during replacement. Distributed backends can use native
-indexes and backend-specific coordination. Starting
-all backends before running any potentially slow invalidator gives their lockout windows the
-widest practical overlap; cross-backend atomicity is not implied.
+When a cache hit sees `lockedOut(secIds)` (leaving the entry in place in case `finish!(false)` aborts) or a load/joiner is rejected due to secondary IDs, retrying immediately would spin and re-run `f` throughout the writer's transaction. Instead, `CaffeineCache_` calls `InvalidationTimeline.awaitQuiescent(ids)`, parking on `appendLock` until all active lockouts on those IDs end. Waiters are interruptible and enforce a single 1-minute monotonic deadline (unaffected by spurious wakeups) that throws a diagnostic `IllegalStateException` on leaked completions or same-thread self-lockouts.
 
-#### Load Sequence (with secondary-ID checking)
+#### Manual Writes and Handoff Boundary
 
-1. When creating a `SpecialPromise` for a missing key, capture the current secondary-invalidation
-    timeline node in the promise. Publish the promise before calling the cached function.
-2. Before publishing the result, compare the promise's scalar epoch with the latest clear
-    for its segment ID and the latest whole-cache clear, both recorded by the cache instance.
-    If the load predates either, discard it and retry. A whole-cache clear supersedes all
-    earlier segment clears and drops their epoch map.
-3. For a cacheable result with secondary IDs, add its secondary-index entries before calling
-    `deliver`, so a secondary-ID invalidation can find the pending promise during publication.
-    `deliver` checks the timeline for invalidations on the result's IDs that were active at the
-    load's start or began before validation.
-4. After staging the result on the promise, replace it with a `CacheEntry`, or remove it for
-    `do-not-cache`. Both use the same invalidation checks. A candidate that isn't stored removes
-    any prospective secondary-index entries.
-5. Callers already waiting on a successfully published promise receive its result
-    directly; later callers read the `CacheEntry` from the map.
+- **Manual writes (`memo-add!`, `load-data`)**: capture a timeline operation and write epochs at batch start, register indexed entries before `map.compute`, and replace whatever mapping is currently at the key (even a load started after the batch), while still honoring segment/cache clears and overlapping secondary-ID invalidations.
+- **Post-publication boundary**: once `map.replace(key, promise, entry)` succeeds, a racing invalidation can remove `entry` while the loader or joiners already holding the delivered promise return its value. Subsequent calls miss.
 
-#### Waiting Out a Lockout
+### Reusing `InvalidationTimeline`
 
-The load publication and cache-hit paths retry when the result's secondary IDs lost to an
-invalidation. A lockout is held open for the whole duration of the invalidating caller's write, so
-an immediate retry would lose again — and re-run the cached function — for that entire window.
-Instead, a retry that was rejected by a secondary-ID lockout calls
-`InvalidationTimeline.awaitQuiescent` on the offending IDs and parks until the last overlapping
-lockout on any of them ends. When a `SpecialPromise` is rejected due to a secondary-ID lockout,
-it also records the offending IDs so concurrent joiners awoken by the rejection park on the
-same lockout rather than immediately starting redundant loads.
-
-`awaitQuiescent` waits on the same monitor that serializes timeline appends, and end-of-invalidation
-appends signal it. The wait uses a one-minute monotonic deadline. If the condition is still active
-at that point, it throws `IllegalStateException` identifying the IDs and suggesting a leaked
-completion or self-lockout. The long timeout is diagnostic rather than a normal duration target:
-valid invalidations should finish quickly, while a production mistake does not produce rapid
-retry/failure churn. The deadline is measured across the entire wait and is not reset by
-spurious wakeups or notifications for unrelated IDs. Waiters are also interruptible.
-
-A cache hit that is locked out parks *without* removing the entry. The lockout may still end with
-`finish!(false)`, in which case the waiter re-reads and serves the untouched entry. No owner-thread
-state is maintained, so timeline validation remains lock-free. A same-thread self-lockout is
-reported by the one-minute wait timeout rather than detected in the publication path.
-
-The timeline is a forward-linked chain with serialized transition appends and lock-free reads.
-Each transition node contains the count of active invalidations per secondary ID after that transition.
-A load's start node summarizes all earlier history, while start nodes appended through the finish
-node record invalidations that began during the load. The `SpecialPromise` retains the start node,
-so the JVM retains exactly the timeline suffix the load may need. Directly invalidating the promise
-releases this reference immediately, even if user code ignores interruption and continues running.
-
-Manual writes (`memo-add!` and `load-data`) replace whichever mapping is present during the per-key
-update, including a promise or completed value from a load that started after the batch. Write
-epochs act as invalidation fences for segment and whole-cache clears and identify entries in the
-secondary index. They do not establish precedence between a manual write and a computed load.
-
-For a manual write with secondary IDs, the cache captures the timeline at the start of the batch
-and registers the prospective entry in the secondary index before validating inside the per-key
-update. If validation rejects the write, the current mapping is preserved and the prospective index
-registration is removed. An invalidation that follows validation can find the entry through the index.
-
-There is a narrow publication-boundary gap: after the promise has been replaced by a
-`CacheEntry`, an invalidation can remove that entry while a caller already holding the
-detached, successfully delivered promise still returns its value. The loader can likewise
-return its computed value after concurrent removal. Memento detects invalidations during
-meaningful load execution through the timeline and promise invalidation, but does not attempt to
-close this final handoff race. Closing it would require successful joiners to re-read the
-map while still not providing an absolute guarantee for the loader itself.
-
-`memento.core/start-invalidation!` orchestrates the two backend lifecycle phases and returns a
-single-use completion function. `memo-clear-sec-id!` starts and immediately completes that lifecycle;
-`with-invalidation` completes it after a successful body or ends it without invalidating when the
-body throws. Core does not create or interpret the Caffeine timeline state.
-
-#### Promise Result CAS
-
-`SpecialPromise.result` is updated through an `AtomicReferenceFieldUpdater`.
-The transitions are:
-
-- `deliver`: CAS from `null` to a published value. Fails if another writer
-  (typically `invalidate`) already moved the field.
-- `deliverException`: CAS from any non-`absent` value to `AltResult(t)`.
-  Fails if `invalidate` already set `EntryMeta.absent`.
-- `invalidate`: unconditional volatile write of `EntryMeta.absent`. Always wins;
-  interrupts the loader thread once via a `STATE` CAS (`AVAILABLE -> INTERRUPTING`).
-- `reject`: unconditional volatile write of `EntryMeta.absent`. Used when
-  validation or publication fails after `deliver`, preventing joiners (which
-  wait on the completion latch before reading `result`) from observing a
-  discarded result.
-
-### Thread Interruption
-
-A key, segment, or whole-cache clear can invalidate a resident `SpecialPromise` directly,
-interrupting the loading thread so it can stop early. Segment and whole-cache clears also record
-an epoch that rejects older loads even if the clear did not find their promises in the cache.
-
-Secondary-ID invalidation can interrupt a loader during publication: the cache registers the
-prospective entry's secondary IDs before replacing the promise, and `invalidateIndexed` can
-invalidate that promise only if its write epoch matches the index pointer's. A stale pointer
-cannot interrupt a newer load. Before the result's IDs are registered, overlaps are detected
-through the timeline once the IDs are known. Rejecting a load through timeline validation alone
-does not interrupt the thread.
-
-### Reusing the Timeline
-
-`memento.base.InvalidationTimeline` is a public JVM utility for cache implementations with
-the same coordination problem. It exposes opaque `Operation` and `Invalidation` handles:
+Custom backends can use `memento.base.InvalidationTimeline` directly:
 
 ```java
 InvalidationTimeline timeline = new InvalidationTimeline();
-InvalidationTimeline.Operation operation = timeline.startOperation();
-InvalidationTimeline.Invalidation invalidation = timeline.startInvalidation(ids);
-// invalidate indexed storage
-timeline.endInvalidation(invalidation);
-boolean retry = timeline.invalidated(operation, resultIds);
-if (retry) {
-    // Park until the lockout closes rather than spinning through it.
+InvalidationTimeline.Operation op = timeline.startOperation();
+InvalidationTimeline.Invalidation inv = timeline.startInvalidation(ids);
+// clear backend storage...
+timeline.endInvalidation(inv);
+if (timeline.invalidated(op, resultIds)) {
     timeline.awaitQuiescent(resultIds);
 }
 ```
 
-An operation handle is the timeline node itself, so capturing it does not allocate. Holding
-the handle keeps subsequent history reachable; implementations should release references to
-it as soon as the operation completes or is cancelled.
-
-## Secondary Index
-
-The `SecondaryIndex` maintains mappings from secondary IDs to cache keys:
-
-```
-[:user 123] -> #{CacheKey[get-user, [123]], CacheKey[get-orders, [123]]}
-[:user 456] -> #{CacheKey[get-user, [456]]}
-[:order 789] -> #{CacheKey[get-order, [789]], CacheKey[get-order-items, [789]]}
-```
-
-When `memo-clear-sec-id!` is called:
-1. Remove the secondary ID's bucket from the index.
-2. Use the bucket's pointers to invalidate matching cache entries.
-
-### EntryMeta
-
-Result metadata is carried by `EntryMeta` (and its subclass `CacheEntry` for stored entries):
-- The actual value (`getV()`)
-- Whether to cache (`isNoCache()`)
-- Set of secondary IDs (`getSecIds()`)
-
-`ICache.cached` and `ICache.ifCached` return raw values (preserving `EntryMeta` when present so multi-cache tiers propagate `do-not-cache` and secondary IDs), and mount points unwrap via `EntryMeta.unwrap` at the function boundary.
+Release `Operation` handles promptly once an operation finishes so subsequent timeline nodes can be garbage-collected.
 
 ## Reload Guards
 
-In development, namespaces are frequently reloaded. When a memoized function's var is redefined:
-1. Old function still exists (with its mount point)
-2. New function is created (with new mount point)
-3. Tag mappings for old function become stale
+Redefining a memoized Var in development leaves its old `TaggedMountPoint` in `@memento.mount/tags`. When `mc/reload-guards?` is enabled (default; disable via `-Dmemento.reloadable=false`), `bind` registers a guard object on `CachedFn` / `CachedMultiFn` with `java.lang.ref.Cleaner` to remove the orphaned mount point from `@tags` and reset its root cache to `no-cache` upon GC.
 
-Reload guards use `java.lang.ref.Cleaner` to clean up:
-- When old memoized function is GCed
-- Its mount point is removed from tag mappings
-- This prevents memory leaks and stale references
+## Cache Lifecycle Summary
 
-Disable for production: `-Dmemento.reloadable=false`
-
-## Cache Lifecycle
-
-### Creation
-
-```clojure
-(m/create {mc/ttl [5 :m]})
-```
-
-1. `memento.base/new-cache` multimethod dispatches on `mc/type`
-2. For Caffeine: builds `Caffeine` instance with configuration and instantiates `CaffeineCache_` (`ICache`)
-
-### Binding
-
-```clojure
-(m/bind #'get-user {} my-cache)
-```
-
-1. Creates `Segment` with function, key-fn, id, config
-2. Creates mount point (Tagged or Untagged based on tags)
-3. Wraps original function in `CachedFn`
-4. Alters var root to the wrapped function
-5. Registers mount point with tag mappings (if tagged)
-
-### Cache Hit
-
-```clojure
-(get-user 123)
-```
-
-1. `CachedFn.invoke` called with args
-2. Resolves active cache via `IMountPoint.mountedCache` (may involve tag lookup)
-3. Creates `CacheKey` from segment ID + transformed args
-4. Caffeine lookup (hit) - returns unwrapped value from `CacheEntry`
-5. Returns to caller
-
-### Cache Miss
-
-1. Steps 1-3 same as hit
-2. Caffeine lookup (miss) - installs `SpecialPromise` and invokes original function with args
-3. Applies `ret-fn` if configured, extracts `noCache` flag and secondary IDs from `EntryMeta` if present
-4. If `noCache` flag set, removes promise and returns without caching
-5. Otherwise stores `CacheEntry` in cache, updates secondary index if secondary IDs are present
-6. Returns unwrapped value to caller
+1. **Create** (`(m/create {mc/type mc/caffeine mc/ttl [5 :m]})`): dispatches `memento.base/new-cache` on `mc/type` (default `mc/*default-type*`, i.e. `mc/none`).
+2. **Bind** (`(m/bind #'get-user {} cache)`): builds a `Segment`, creates a `TaggedMountPoint` or `UntaggedMountPoint`, wraps the function in `CachedFn` / `CachedMultiFn`, and updates the Var root (or returns the wrapped fn).
+3. **Invoke** (`(get-user 123)`): `CachedFn.invoke` resolves `mp.mountedCache()`, looks up `CacheKey(id, keyFn(args))`, unwraps `EntryMeta` at the mount boundary, and returns the value.
 
 ## Extending Memento
 
-### Custom Cache Implementation
-
-Implement `memento.base/ICache`:
+Implement `memento.base.ICache` and register multimethods in `memento.base`:
 
 ```clojure
-(defrecord MyCache [...]
-  ICache
-  (conf [this] ...)
-  (cached [this segment args] ...)
-  (ifCached [this segment args] ...)
-  (invalidate [this segment] ...)
-  (invalidate [this segment args] ...)
-  (invalidateAll [this] ...)
-  (addEntries [this segment args-to-vals] ...)
-  (asMap [this] ...)
-  (asMap [this segment] ...))
-```
+(defmethod memento.base/new-cache :my/cache [conf]
+  (->MyCache conf))
 
-Register with multimethod:
-
-```clojure
-(defmethod memento.base/new-cache :my-cache-type
-  [conf]
-  (->MyCache ...))
-
-(defmethod memento.base/start-secondary-invalidation! :my-cache-type
-   [_ sec-ids]
-  ;; Establish a lightweight lockout and return backend-specific state.
+(defmethod memento.base/start-secondary-invalidation! :my/cache [_ sec-ids]
+  ;; Start lockout and return backend state
   ...)
 
-(defmethod memento.base/finalize-invalidation! :my-cache-type
-   [_ sec-ids state invalidate?]
-   ;; Invalidate active storage domains when invalidate? is true, then release the lockout.
-   nil)
+(defmethod memento.base/finalize-invalidation! :my/cache [_ sec-ids state invalidate?]
+  ;; Clear matching entries when invalidate? is true, then release lockout
+  nil)
 ```
 
-If your custom backend defines configuration keys outside `memento.*` namespaces and you want
-users to place them directly at the root of function metadata (in `defmemo`, 1-arg `memo`, or
-`ns-scan`), derive those keys from `:memento.config/conf`:
+To allow custom config keys outside `memento.*` namespaces at the root of `defmemo` / `memo` metadata, derive them from `:memento.config/conf`:
 
 ```clojure
 (derive :my.cache/host :memento.config/conf)
-```
-
-Otherwise, users can still pass them inside the `:memento.core/cache` map or in 2-arg/3-arg `memo`.
-
-Use:
-
-```clojure
-(m/memo my-fn {mc/type :my-cache-type ...})
 ```

@@ -41,9 +41,9 @@
       (c 2)
       (c 3)
       (advance-ms! now 1100)
-      (is (= {'(2) 2 '(3) 3} (m/as-map c)))
-      (advance-ms! now 1000)
-      (is (= {'(3) 3} (m/as-map c))))))
+      (is (= [{[2] 2 [3] 3} {[3] 3}]
+             [(m/as-map c)
+              (do (advance-ms! now 1000) (m/as-map c))])))))
 
 ;; ---------------------------------------------------------------------------
 ;; Custom Expiry: fade (access-based) per entry
@@ -312,13 +312,10 @@
                       (fade [_ _ _k _v]))))]
       (c 1)
       (c 2)
-      (is (= {'(2) 2} (m/as-map c)))
-      (reset! call-count 0)
-      (c 1)
-      (is (= 1 @call-count))
-      (reset! call-count 0)
-      (c 2)
-      (is (= 0 @call-count)))))
+      (is (= {:entries {[2] 2} :odd [1 3] :even [2 3]}
+             {:entries (m/as-map c)
+              :odd [(c 1) @call-count]
+              :even [(c 2) @call-count]})))))
 
 ;; ---------------------------------------------------------------------------
 ;; Interaction with secondary index (with-sec-id)

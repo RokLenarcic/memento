@@ -1,5 +1,6 @@
 package memento.base;
 
+import clojure.lang.ISeq;
 import clojure.lang.IPersistentSet;
 import clojure.lang.PersistentHashSet;
 
@@ -15,6 +16,39 @@ public class EntryMeta {
 
     public static EntryMeta of(Object v, boolean noCache, IPersistentSet secIds) {
         return new EntryMeta(v, noCache, secIds);
+    }
+
+    public static EntryMeta doNotCache(Object value) {
+        if (value instanceof EntryMeta) {
+            EntryMeta metadata = (EntryMeta) value;
+            return metadata.isNoCache() ? metadata : of(metadata.getV(), true, metadata.getSecIds());
+        }
+        return of(value, true, PersistentHashSet.EMPTY);
+    }
+
+    public static EntryMeta withSecId(Object value, Object id) {
+        if (value instanceof EntryMeta) {
+            EntryMeta metadata = (EntryMeta) value;
+            return of(metadata.getV(), metadata.isNoCache(), (IPersistentSet) metadata.getSecIds().cons(id));
+        }
+        return of(value, false, (IPersistentSet) PersistentHashSet.EMPTY.cons(id));
+    }
+
+    public static EntryMeta merge(EntryMeta original, Object transformed) {
+        if (!(transformed instanceof EntryMeta)) {
+            return of(transformed, original.isNoCache(), original.getSecIds());
+        }
+        EntryMeta metadata = (EntryMeta) transformed;
+        IPersistentSet ids = metadata.getSecIds();
+        if (!metadata.hasSecIds()) {
+            ids = original.getSecIds();
+        } else if (original.hasSecIds()) {
+            ids = ids instanceof PersistentHashSet ? ids : PersistentHashSet.create(ids.seq());
+            for (ISeq remaining = original.getSecIds().seq(); remaining != null; remaining = remaining.next()) {
+                ids = (IPersistentSet) ids.cons(remaining.first());
+            }
+        }
+        return of(metadata.getV(), original.isNoCache() || metadata.isNoCache(), ids);
     }
 
     protected final Object v;

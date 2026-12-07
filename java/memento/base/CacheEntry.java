@@ -26,16 +26,8 @@ public class CacheEntry extends EntryMeta {
         return new CacheEntry(result, PersistentHashSet.EMPTY, writeEpoch);
     }
 
-    public final Object getValue() {
-        return v;
-    }
-
     public final long getWriteEpoch() {
         return writeEpoch;
-    }
-
-    public final boolean hasSecId(Object secId) {
-        return secIds.contains(secId);
     }
 
     @Override

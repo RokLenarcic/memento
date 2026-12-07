@@ -29,12 +29,12 @@
                  (mine {}) (them {})
                  (mine nil) (them nil)))
     (testing "That the memo function has a proper cache"
-      (is (memoized? mine))
-      (is (not (memoized? them)))
-      (is (= 42 (mine 42)))
-      (is (not (empty? (into {} (as-map mine)))))
-      (is (memo-clear! mine))
-      (is (empty? (into {} (as-map mine))))))
+      (is (= {:memoized [true false] :value 42 :populated true :cleared true :entries {}}
+             {:memoized [(memoized? mine) (memoized? them)]
+              :value (mine 42)
+              :populated (boolean (seq (as-map mine)))
+              :cleared (identical? mine (memo-clear! mine))
+              :entries (as-map mine)}))))
   (testing "That the cache retries in case of exceptions"
     (let [access-count (atom 0)
           f (factory
@@ -60,9 +60,7 @@
   (testing "Null return caching."
     (let [access-count (atom 0)
           mine (factory (fn [] (swap! access-count inc) nil))]
-      (is (nil? (mine)))
-      (is (nil? (mine)))
-      (is (= @access-count 1)))))
+      (is (= [nil nil 1] [(mine) (mine) @access-count])))))
 
 (deftest test-memo (check-core-features #(memo % inf)))
 
@@ -115,33 +113,30 @@
               :icache (instance? ICache (active-cache id))
               :as-map (as-map id)})))
     (testing "that a populated function looks correct after some interactions"
-      (is (= 42 (id 42)))
-      (is (= {'(42) 42} (as-map id)))
-      (is (= [] (id [])))
-      (is (= {'(42) 42 '([]) []} (as-map id)))
-      (testing "that upon memoizing again, the cache should not change"
-        (is (= [] (id [])))
-        (is (= {'(42) 42 '([]) []} (as-map id))))
-      (testing "if clearing the cache works as expected"
-        (is (memo-clear! id))
-        (is (empty? (as-map id)))))
+      (is (= [[42 {[42] 42}]
+              [[] {[42] 42 [[]] []}]
+              [[] {[42] 42 [[]] []}]
+              [id {}]]
+             [[(id 42) (as-map id)]
+              [(id []) (as-map id)]
+              [(id []) (as-map id)]
+              [(memo-clear! id) (as-map id)]])))
     (testing "that after all manipulations, the cache maintains its identity"
       (is (identical? CACHE_IDENTITY (active-cache id))))
     (testing "that a cache can be seeded and used normally"
       (memo-clear! id)
-      (is (memo-add! id {[42] 42}))
-      (is (= {:val 42 :map {[42] 42}}
-             {:val (id 42) :map (as-map id)}))
-      (is (= {:val 108 :map {[42] 42 [108] 108}}
-             {:val (id 108) :map (as-map id)}))
-      (is (memo-add! id {[111] nil [nil] 111}))
-      (is (= {:nil-arg 111 :nil-val nil :map {[42] 42 [108] 108 [111] nil [nil] 111}}
-             {:nil-arg (id nil) :nil-val (id 111) :map (as-map id)})))
+      (is (= {:seeded [id 24 {[42] 24}]
+              :computed [108 {[42] 24 [108] 108}]
+              :with-nils [id 111 nil {[42] 24 [108] 108 [111] nil [nil] 111}]}
+             {:seeded [(memo-add! id {[42] 24}) (id 42) (as-map id)]
+              :computed [(id 108) (as-map id)]
+              :with-nils [(memo-add! id {[111] nil [nil] 111}) (id nil) (id 111) (as-map id)]})))
     (testing "that we can get back the original function"
-      (is (memo-clear! id))
-      (is (memo-add! id {[42] 24}))
-      (is (= {:cached 24 :unwrapped 42}
-             {:cached (id 42) :unwrapped ((memo-unwrap id) 42)})))))
+      (is (= {:cleared id :added id :cached 24 :unwrapped 42}
+             {:cleared (memo-clear! id)
+              :added (memo-add! id {[42] 24})
+              :cached (id 42)
+              :unwrapped ((memo-unwrap id) 42)})))))
 
 (deftest memo-with-seed-cmemoize-18
   (let [mine (memo identity (assoc inf mc/seed {[42] 99}))]

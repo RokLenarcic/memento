@@ -2,11 +2,10 @@ package memento.mount;
 
 import clojure.lang.IPersistentMap;
 import clojure.lang.ISeq;
+import clojure.lang.RT;
 import memento.base.EntryMeta;
 import memento.base.ICache;
 import memento.base.Segment;
-
-import java.lang.ref.Cleaner;
 
 /**
  * Interface for cache mount
@@ -18,7 +17,9 @@ public interface IMountPoint {
      *
      * @return a map of cache entries for this mount point
      */
-    IPersistentMap asMap();
+    default IPersistentMap asMap() {
+        return mountedCache().asMap(segment());
+    }
 
     /**
      * Return cached value, possibly invoking the function with the args to
@@ -27,7 +28,9 @@ public interface IMountPoint {
      * @param args the function arguments; {@code null} and empty sequences both mean zero arguments
      * @return the loaded or previously cached value
      */
-    Object cached(ISeq args);
+    default Object cached(ISeq args) {
+        return EntryMeta.unwrap(mountedCache().cached(segment(), RT.seq(args)));
+    }
 
     /**
      * Look up a cached value without loading it.
@@ -35,7 +38,9 @@ public interface IMountPoint {
      * @param args the function arguments; {@code null} and empty sequences both mean zero arguments
      * @return the immediately available cached value, or {@link EntryMeta#absent}
      */
-    Object ifCached(ISeq args);
+    default Object ifCached(ISeq args) {
+        return EntryMeta.unwrap(mountedCache().ifCached(segment(), RT.seq(args)));
+    }
 
     /**
      * @return the collection of tags for this mount point
@@ -56,14 +61,18 @@ public interface IMountPoint {
      * @param args the function arguments; {@code null} and empty sequences both mean zero arguments
      * @return the cache used for the invalidation
      */
-    ICache invalidate(ISeq args);
+    default ICache invalidate(ISeq args) {
+        return mountedCache().invalidate(segment(), RT.seq(args));
+    }
 
     /**
      * Invalidate all entries for this mount point in its active cache.
      *
      * @return the cache used for the invalidation
      */
-    ICache invalidateAll();
+    default ICache invalidateAll() {
+        return mountedCache().invalidate(segment());
+    }
 
     /**
      * @return the active cache, including any scoped override
@@ -81,12 +90,7 @@ public interface IMountPoint {
      * @param argsToVals a map from function argument lists to values to store
      * @return the cache used for the insertion
      */
-    ICache addEntries(IPersistentMap argsToVals);
-
-    // Keep wrapper defaults on DelegatingMountPoint so initializing a wrapper does not start this cleaner.
-    Cleaner cleaner = Cleaner.create();
-
-    static void register(Object guardObject, Runnable cleanupAction) {
-        cleaner.register(guardObject, cleanupAction);
+    default ICache addEntries(IPersistentMap argsToVals) {
+        return mountedCache().addEntries(segment(), argsToVals);
     }
 }
