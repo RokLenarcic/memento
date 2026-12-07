@@ -75,17 +75,6 @@
     (and (not expiry) fade) (.expireAfterAccess (Durations/nanos fade) TimeUnit/NANOSECONDS)
     ticker (.ticker (reify Ticker (read [_] (long (ticker)))))))
 
-(defn assoc-imm-val!
-  "Apply xf to an immediately available cache value and assoc it into the transient map.
-   Probe a SpecialPromise without waiting and skip absent values."
-  [transient-m k v xf]
-  (let [cv (if (instance? SpecialPromise v)
-             (.getNow ^SpecialPromise v)
-             v)]
-    (if (identical? cv b/absent)
-      transient-m
-      (assoc! transient-m k (xf cv)))))
-
 (defmethod b/new-cache :memento.core/caffeine [conf]
   (CaffeineCache_.
     conf
@@ -114,14 +103,20 @@
     (finally
       (.endInvalidation SecondaryIndex/INSTANCE state))))
 
-(defn to-data [cache]
+(defn to-data
+  "Export stored Caffeine values as a map keyed by [segment-id args], or by
+   [segment-id args secondary-ids] when the entry has a set of secondary IDs.
+   The format uses plain Clojure data; the serializer must support the IDs,
+   arguments, and values in the cache.
+   Entries under an active secondary-ID lockout are included until invalidated."
+  [cache]
   (when (instance? CaffeineCache_ cache)
-    (persistent!
-      (reduce (fn [m [^CacheKey k v]]
-                (assoc-imm-val! m [(.getId k) (.getArgs k)] v b/unwrap-meta))
-              (transient {})
-              (.rawMap ^CaffeineCache_ cache)))))
+    (.toData ^CaffeineCache_ cache)))
 
-(defn load-data [cache data-map]
+(defn load-data
+  "Load a map in the format returned by to-data and return the cache.
+   Entries with secondary IDs are indexed when the target cache supports it.
+   Older exports with two-element keys still load as values without secondary IDs."
+  [cache data-map]
   (.loadData ^CaffeineCache_ cache data-map)
   cache)

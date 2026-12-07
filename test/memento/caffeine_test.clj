@@ -1,14 +1,16 @@
 (ns memento.caffeine-test
-  (:require [clojure.test :refer :all]
+  (:require [clojure.edn :as edn]
+            [clojure.test :refer :all]
             [memento.base :as b]
             [memento.core :as m]
             [memento.config :as mc]
             [memento.caffeine :refer :all]
             [memento.caffeine.config :as mcc])
   (:import (com.github.benmanes.caffeine.cache RemovalCause)
+           (java.util AbstractMap)
            (java.util.concurrent Executor)
            (memento.base CacheKey Durations Segment)
-           (memento.caffeine CaffeineCache_)))
+           (memento.caffeine CaffeineCache_ Expiry)))
 
 (deftest cache-builder-options-test
   (testing "conf->builder configures Caffeine builder options"
@@ -150,23 +152,47 @@
           (finally
             (deliver release true)))))))
 
-(deftest manual-write-supersedes-an-active-load-test
-  (let [started (promise)
-        release (promise)
-        f (m/memo (fn [x]
-                    (deliver started true)
-                    @release
-                    x)
-                  {mc/type mc/caffeine})
-        loader (future (f 1))]
-    (try
-      (is (true? (deref started 5000 :timeout)))
-      (m/memo-add! f {[1] :replacement})
-      (deliver release true)
-      (is (= [:replacement {[1] :replacement}]
-             [(deref loader 5000 :timeout) (m/as-map f)]))
-      (finally
-        (deliver release true)))))
+(deftest manual-write-wins-over-later-load-test
+  (doseq [operation [:memo-add :load-data]
+          load-state [:in-flight :published]]
+    (testing (str operation " with a later " load-state " load")
+      (let [cache (m/create {mc/type mc/caffeine})
+            write-started (promise)
+            release-write (promise)
+            load-started (promise)
+            release-load (promise)
+            pause-write! (fn [] (deliver write-started true) (deref release-write 5000 :timeout))
+            writer (m/bind identity {mc/id ::manual-write
+                                     mc/key-fn (fn [args] (pause-write!) args)} cache)
+            f (m/bind (fn [_]
+                        (deliver load-started true)
+                        (deref release-load 5000 :timeout)
+                        :computed)
+                      {mc/id ::manual-write} cache)
+            writing (future
+                      (case operation
+                        :memo-add (m/memo-add! writer {[1] :manual})
+                        :load-data (let [data {[::manual-write [1]] :manual}]
+                                     (load-data cache
+                                                (proxy [AbstractMap] []
+                                                  (size [] (count data))
+                                                  (entrySet [] (pause-write!) (.entrySet ^java.util.Map data))))))
+                      :done)]
+        (try
+          (is (true? (deref write-started 5000 :timeout)))
+          (let [loading (future (f 1))]
+            (is (true? (deref load-started 5000 :timeout)))
+            (when (= :published load-state)
+              (deliver release-load true)
+              (is (= :computed (deref loading 5000 :timeout))))
+            (deliver release-write true)
+            (is (= :done (deref writing 5000 :timeout)))
+            (deliver release-load true)
+            (is (= [(if (= :published load-state) :computed :manual) :manual {[1] :manual}]
+                   [(deref loading 5000 :timeout) (f 1) (m/as-map f)])))
+          (finally
+            (deliver release-write true)
+            (deliver release-load true)))))))
 
 (deftest data-loading-unloading
   (testing "Serializes"
@@ -178,6 +204,25 @@
       (load-data (m/active-cache c) {["X" '(4)] 5})
       (is (= (b/as-map (m/active-cache c))
              {(CacheKey. "X" [4]) 5})))))
+
+(deftest exported-secondary-ids-survive-edn-round-trip-test
+  (let [conf {mc/type mc/caffeine mc/id ::export}
+        source (m/memo (fn [x]
+                         (case x
+                           :tagged-nil (-> nil (m/with-sec-id ::shared) (m/with-sec-id ::specific))
+                           :tagged (m/with-sec-id :value ::shared)
+                           :plain :plain))
+                       conf)
+        restored (m/memo (constantly :recomputed) conf)]
+    (run! source [:tagged-nil :tagged :plain])
+    (load-data (m/active-cache restored)
+               (edn/read-string (pr-str (to-data (m/active-cache source)))))
+    (is (= [{[:tagged-nil] nil [:tagged] :value [:plain] :plain}
+            {[:tagged] :value [:plain] :plain}
+            {[:plain] :plain}]
+           [(m/as-map restored)
+            (do (m/memo-clear-sec-id! ::specific) (m/as-map restored))
+            (do (m/memo-clear-sec-id! ::shared) (m/as-map restored))]))))
 
 (deftest soft-values-test
   (let [calls (atom 0)
@@ -205,26 +250,167 @@
     (b/invalidate cache s-long)
     (is (= {} (b/as-map cache s-int)))))
 
-(deftest segment-clear-rejects-an-overlapping-write-from-an-equivalent-id-test
+(deftest stalled-manual-write-preserves-post-clear-load-test
+  (doseq [operation [:memo-add :load-data]
+          clear [:segment :cache]]
+    (testing (str operation " racing with " clear " clear")
+      (let [cache (m/create {mc/type mc/caffeine})
+            started (promise)
+            release (promise)
+            pause! (fn [] (deliver started true) (deref release 5000 :timeout))
+            writer (m/bind identity {mc/id (int 7) mc/key-fn (fn [args] (pause!) args)} cache)
+            f (m/bind (constantly :fresh) {mc/id (long 7)} cache)
+            loading (future
+                      (case operation
+                        :memo-add (m/memo-add! writer {[1] :stale [2] (m/do-not-cache nil)})
+                        :load-data (let [data {[7 [1]] :stale [7 [2]] (m/do-not-cache nil)}]
+                                     (load-data cache
+                                                (proxy [AbstractMap] []
+                                                  (size [] (count data))
+                                                  (entrySet [] (pause!) (.entrySet ^java.util.Map data))))))
+                       :done)]
+        (try
+          (is (true? (deref started 5000 :timeout)))
+          (case clear
+            :segment (m/memo-clear! f)
+            :cache (m/memo-clear-cache! cache))
+          (f 1)
+          (f 2)
+          (deliver release true)
+          (is (= [:done {[1] :fresh [2] :fresh}]
+                 [(deref loading 5000 :timeout) (m/as-map f)]))
+          (finally
+            (deliver release true)))))))
+
+(deftest manual-write-overlapping-an-aborted-secondary-lockout-preserves-existing-entry-test
   (let [cache (m/create {mc/type mc/caffeine})
         started (promise)
         release (promise)
-        writer-segment (Segment. identity
-                                 (fn [args]
-                                   (deliver started true)
-                                   @release
-                                   args)
-                                 (int 7) {})
-        clear-segment (Segment. identity identity (long 7) {})
-        writer (future (b/put-all cache writer-segment {'(1) :stale}) :done)]
+        f (m/bind identity {mc/id ::aborted-write} cache)
+        writer (m/bind identity {mc/id ::aborted-write
+                                 mc/key-fn (fn [args]
+                                             (deliver started true)
+                                             (deref release 5000 :timeout)
+                                             args)} cache)]
+    (f 1)
+    (let [writing (future
+                    (m/memo-add! writer {[1] (m/with-sec-id :stale ::aborted-write)})
+                    :done)]
+      (try
+        (is (true? (deref started 5000 :timeout)))
+        ((m/start-invalidation! ::aborted-write) false)
+        (deliver release true)
+        (is (= [:done {[1] 1}] [(deref writing 5000 :timeout) (m/as-map f)]))
+        (finally
+          (deliver release true))))))
+
+(deftest secondary-invalidation-waits-for-an-unpublished-manual-write-test
+  (let [started (promise)
+        release (promise)
+        expiry (reify Expiry
+                 (ttl [_ _ _ value]
+                   (when (= value :manual)
+                     (deliver started true)
+                     (deref release 5000 :timeout))
+                   nil)
+                 (fade [_ _ _ _] nil))
+        f (m/memo identity {mc/type mc/caffeine mcc/expiry expiry})
+        writer (future (m/memo-add! f {[1] (m/with-sec-id :manual ::pending-write)}) :done)]
     (try
       (is (true? (deref started 5000 :timeout)))
-      (b/invalidate cache clear-segment)
-      (deliver release true)
-      (is (= [:done b/absent 1]
-             [(deref writer 5000 :timeout)
-              (b/if-cached cache writer-segment '(1))
-              (b/cached cache clear-segment '(1))]))
+      (let [finish! (m/start-invalidation! ::pending-write)
+            clearing (future (finish! true) :cleared)]
+        (is (= :waiting (deref clearing 100 :waiting)))
+        (deliver release true)
+        (is (= [:done :cleared :missing {}]
+               [(deref writer 5000 :timeout) (deref clearing 5000 :timeout)
+                (m/if-cached [value (f 1)] value :missing) (m/as-map f)])))
+      (finally
+        (deliver release true)))))
+
+(deftest indexed-manual-write-rejected-inside-compute-does-not-cancel-active-load-test
+  (let [load-started (promise)
+        release-load (promise)
+        write-started (promise)
+        release-write (promise)
+        calls (atom 0)
+        writer-thread (promise)
+        ^CaffeineCache_ cache (m/create {mc/type mc/caffeine mc/ttl 10
+                                        mcc/ticker (fn []
+                                                     (when (and (identical? (Thread/currentThread) (deref writer-thread 0 nil))
+                                                                (not (realized? write-started)))
+                                                       (deliver write-started true)
+                                                       (deref release-write 5000 :timeout))
+                                                     0)})
+        f (m/bind (fn [x]
+                    (swap! calls inc)
+                    (deliver load-started true)
+                    (deref release-load 5000 :timeout)
+                    x)
+                  {mc/id ::rejected-write} cache)
+        loading (future (f 1))]
+    (try
+      (is (true? (deref load-started 5000 :timeout)))
+      (let [writing (future
+                      (deliver writer-thread (Thread/currentThread))
+                      (m/memo-add! f {[1] (m/with-sec-id :rejected ::rejected-write)})
+                      :done)]
+        (is (true? (deref write-started 5000 :timeout)))
+        (m/memo-clear-sec-id! ::rejected-write)
+        (deliver release-write true)
+        (is (= :done (deref writing 5000 :timeout)))
+        (deliver release-load true)
+         (is (= [1 1 {[1] 1}] [(deref loading 5000 :timeout) @calls (m/as-map f)])))
+      (finally
+        (deliver release-write true)
+        (deliver release-load true)))))
+
+(deftest inspection-includes-locked-out-stored-entries-until-invalidation-test
+  (let [f (m/memo (fn [_] (m/with-sec-id nil ::inspection)) {mc/type mc/caffeine mc/id ::inspection})
+        cache (m/active-cache f)
+        inspect (fn [] [(m/as-map f) (b/as-map cache) (to-data cache)
+                        (m/if-cached [value (f 1)] value :missing)])]
+    (f 1)
+    (let [finish! (m/start-invalidation! ::inspection)]
+      (try
+        (is (= [{[1] nil} {(CacheKey. ::inspection [1]) nil} {[::inspection [1] #{::inspection}] nil} :missing]
+               (inspect)))
+        (finally (finish! false))))
+    (is (= [{[1] nil} {(CacheKey. ::inspection [1]) nil} {[::inspection [1] #{::inspection}] nil} nil]
+           (inspect)))
+    (m/memo-clear-sec-id! ::inspection)
+    (is (= [{} {} {} :missing] (inspect)))))
+
+(deftest inspection-skips-a-cleared-entry-still-in-the-storage-map-test
+  (let [f (m/memo identity {mc/type mc/caffeine mc/id ::stale-inspection})
+        ^CaffeineCache_ cache (m/active-cache f)
+        key (CacheKey. ::stale-inspection [1])]
+    (f 1)
+    (let [old-entry (.get (.rawMap cache) key)]
+      (m/memo-clear! f)
+      ;; Model a value installed before its racing clear's sweep could see it.
+      (.put (.rawMap cache) key old-entry)
+      (is (= [{} {} {} :missing]
+             [(m/as-map f) (b/as-map cache) (to-data cache)
+              (m/if-cached [value (f 1)] value :missing)])))))
+
+(deftest inspection-skips-a-do-not-cache-load-test
+  (let [started (promise)
+        release (promise)
+        f (m/memo (fn [_]
+                    (deliver started true)
+                    (deref release 5000 :timeout)
+                    (m/do-not-cache :uncached))
+                  {mc/type mc/caffeine})
+        cache (m/active-cache f)
+        inspect (fn [] [(m/as-map f) (to-data cache) (m/if-cached [value (f 1)] value :missing)])
+        loader (future (f 1))]
+    (try
+      (is (true? (deref started 5000 :timeout)))
+      (let [pending (inspect)]
+        (deliver release true)
+        (is (= [[{} {} :missing] :uncached [{} {} :missing]]
+               [pending (deref loader 5000 :timeout) (inspect)])))
       (finally
         (deliver release true)))))
 

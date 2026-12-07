@@ -148,6 +148,12 @@
       (is (= {:v41 41 :v42 99 :v43 43 :map {[41] 41 [42] 99 [43] 43}}
              {:v41 (mine 41) :v42 (mine 42) :v43 (mine 43) :map (as-map mine)})))))
 
+(deftest sorted-map-entries-test
+  (let [entries (sorted-map [1] :one [2] :two)]
+    (are [f] (= [:one :two entries] [(f 1) (f 2) (as-map f)])
+      (memo-add! (memo identity inf) entries)
+      (memo identity (assoc inf mc/seed entries)))))
+
 (deftest memo-with-dropped-args
   (let [mine (memo + (assoc inf mc/key-fn rest))]
     (testing "that key-fn collapses the cache key space"

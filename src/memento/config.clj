@@ -45,7 +45,8 @@
   on same Var. Options are:
   - :keep, keeps old cache binding
   - :new, keeps the new cache binding
-  - :stack, stacks the caches, so the new binding wraps the older cached function"
+  - :stack, wraps the older cached function as-is. The new binding caches the value that
+    function returns; the older binding's do-not-cache and secondary IDs do not carry over."
   :memento.core/bind-mode)
 
 (def key-fn

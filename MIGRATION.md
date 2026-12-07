@@ -44,7 +44,7 @@ Version 3.0 removes the deprecated tag-pair invalidation API. Use secondary IDs 
    ;; New
    (m/with-sec-id value [:user user-id])
    (m/memo-clear-sec-id! [:user user-id])
-   (m/start-invalidation! [:user user-id] [:order order-id])
+   ((m/start-invalidation! [:user user-id] [:order order-id]) true)
    ```
 
 2. **Previously deprecated Guava aliases removed**:

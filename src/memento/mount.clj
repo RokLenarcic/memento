@@ -6,7 +6,7 @@
             [memento.config :as config])
   (:import (clojure.lang AFn IFn MultiFn RestFn)
            (memento.base EntryMeta ICache Segment)
-           (memento.mount Cached CachedFn CachedMultiFn IMountPoint WrappedFn)))
+           (memento.mount Cached CachedFn CachedMultiFn IMountPoint)))
 
 (def ^:dynamic *caches* "Contains thread-local map of mount point to scoped cache override, or nil." nil)
 (def tags "Map tag to mount-point" (atom {}))
@@ -85,11 +85,25 @@
     (nil? mount-conf) {}
     :else {config/tags ((if (sequential? mount-conf) vec vector) mount-conf)}))
 
+(defn- invoke-fn [f args]
+  (if (instance? RestFn f)
+    (.applyTo ^RestFn f args)
+    (AFn/applyToHelper f args)))
+
 (defn wrap-fn
   [f ret-fn ret-ex-fn]
-  (if (or ret-fn ret-ex-fn)
-    (WrappedFn. f ret-fn ret-ex-fn)
-    f))
+  (cond
+    (and ret-fn ret-ex-fn)
+    (fn [& args]
+      (try (ret-fn args (invoke-fn f args))
+           (catch Throwable t (throw ^Throwable (or (ret-ex-fn args t) t)))))
+    ret-fn
+    (fn [& args] (ret-fn args (invoke-fn f args)))
+    ret-ex-fn
+    (fn [& args]
+      (try (invoke-fn f args)
+           (catch Throwable t (throw ^Throwable (or (ret-ex-fn args t) t)))))
+    :else f))
 
 (defn create-mount
   "Create mount record by specified map conf"

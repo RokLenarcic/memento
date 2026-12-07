@@ -20,6 +20,17 @@ Cached data becomes stale when the underlying data changes. Good invalidation en
 (m/memo-clear! get-user)  ; Clears all entries for get-user in its active cache
 ```
 
+If you create many short-lived memoized functions that share a long-lived Caffeine cache, calling
+`(m/memo-clear! f)` on each one can keep those functions and anything they capture alive. The cache
+retains one clear record per distinct ID until the whole cache is cleared, and the default ID for
+an anonymous function is the function object itself. The cache's size limit does not bound these
+records.
+
+To avoid retaining closures, pass an explicit, lightweight [`:memento.core/id`](configuration.md#mcid)
+when memoizing. Reuse a stable ID for instances of the same logical function that should share
+entries. A fresh lightweight ID for every instance avoids retaining the closures, but the number
+of clear records still grows.
+
 ### Clear a Specific Entry
 
 Pass the same arguments that were used to cache the value:
@@ -286,6 +297,11 @@ You can pre-populate or manually update cache entries:
 (m/memo-add! get-user {[123] {:id 123 :name "Alice"}
                        [456] {:id 456 :name "Bob"}})
 ```
+
+In Caffeine, `memo-add!` and `memento.caffeine/load-data` replace the mapping for each key when the
+write reaches it. A manual value takes precedence over an in-flight or already cached load, even
+if the load started after the manual batch. Segment and whole-cache clears still reject older
+batches, and entries with secondary IDs still honor matching invalidation windows.
 
 This is useful for:
 - Pre-warming caches on startup

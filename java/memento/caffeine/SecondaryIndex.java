@@ -109,9 +109,9 @@ public final class SecondaryIndex {
         while (ids != null) {
             EquivKey id = lookupKey(ids.first());
             lookup.computeIfPresent(id, (ignored, entries) -> {
-                    entries.remove(new IndexEntry(id, entries, cache, entry, null));
-                    return entries.isEmpty() ? null : entries;
-                });
+                entries.remove(new IndexEntry(id, entries, cache, entry, null));
+                return entries.isEmpty() ? null : entries;
+            });
             ids = ids.next();
         }
     }

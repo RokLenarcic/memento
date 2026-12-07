@@ -110,7 +110,6 @@ From 11 stack frames down to 3.
 - **`Cached`**: Marker interface for memoized functions
 - **`CachedFn`**: IFn implementation that delegates to mount point
 - **`CachedMultiFn`**: MultiFn wrapper for memoized multimethods
-- **`WrappedFn`**: `RestFn` wrapper for mount-level `ret-fn` / `ret-ex-fn` with direct `applyTo`
 
 ### `memento.caffeine`
 
@@ -176,16 +175,15 @@ widest practical overlap; cross-backend atomicity is not implied.
     `deliver`, so a subsequent secondary-ID invalidation can find the pending promise. `deliver`
     checks whether any result secondary ID was active at the load's start or began invalidation
     before its timeline snapshot.
-4. CAS-publish the candidate value onto the `SpecialPromise`, then replace the promise with the
-    canonical `CacheEntry`. Failed candidates remove their secondary-index entries and retry.
-5. A `do-not-cache` result removes its promise from the map before delivery. It is still checked
-    against result-derived secondary-ID invalidation, but is never retained as a `CacheEntry`.
-6. Callers already waiting on a successfully published promise receive its result
+4. After staging the result on the promise, replace it with a `CacheEntry`, or remove it for
+    `do-not-cache`. Both use the same invalidation checks. A candidate that isn't stored removes
+    any prospective secondary-index entries.
+5. Callers already waiting on a successfully published promise receive its result
     directly; later callers read the `CacheEntry` from the map.
 
 #### Waiting Out a Lockout
 
-Steps 4 and 5 above, and the cache-hit path, retry when the result's secondary IDs lost to an
+The load publication and cache-hit paths retry when the result's secondary IDs lost to an
 invalidation. A lockout is held open for the whole duration of the invalidating caller's write, so
 an immediate retry would lose again — and re-run the cached function — for that entire window.
 Instead, a retry that was rejected by a secondary-ID lockout calls
@@ -214,12 +212,15 @@ node record invalidations that began during the load. The `SpecialPromise` retai
 so the JVM retains exactly the timeline suffix the load may need. Directly invalidating the promise
 releases this reference immediately, even if user code ignores interruption and continues running.
 
-For manual tagged insertion, the cache captures an operation boundary, writes the delegate entry,
-adds the index entries, and validates the operation against the timeline. An invalidation before
-or during index registration is detected by that validation and removes both registrations; one
-after successful validation finds the fully registered index entry. Index entry write epochs are
-generation identifiers that prevent stale index pointers from removing replacement values; they
-do not order secondary invalidations.
+Manual writes (`memo-add!` and `load-data`) replace whichever mapping is present during the per-key
+update, including a promise or completed value from a load that started after the batch. Write
+epochs act as invalidation fences for segment and whole-cache clears and identify entries in the
+secondary index. They do not establish precedence between a manual write and a computed load.
+
+For a manual write with secondary IDs, the cache captures the timeline at the start of the batch
+and registers the prospective entry in the secondary index before validating inside the per-key
+update. If validation rejects the write, the current mapping is preserved and the prospective index
+registration is removed. An invalidation that follows validation can find the entry through the index.
 
 There is a narrow publication-boundary gap: after the promise has been replaced by a
 `CacheEntry`, an invalidation can remove that entry while a caller already holding the
@@ -298,13 +299,12 @@ The `SecondaryIndex` maintains mappings from secondary IDs to cache keys:
 ```
 
 When `memo-clear-sec-id!` is called:
-1. Look up all cache keys for the secondary ID
-2. Invalidate each key in the cache
-3. Remove the mapping from the index
+1. Remove the secondary ID's bucket from the index.
+2. Use the bucket's pointers to invalidate matching cache entries.
 
 ### EntryMeta
 
-Result metadata is carried by `EntryMeta` (and its subclasses `NoCacheEntryMeta` for `do-not-cache` and `CacheEntry` for stored entries):
+Result metadata is carried by `EntryMeta` (and its subclass `CacheEntry` for stored entries):
 - The actual value (`getV()`)
 - Whether to cache (`isNoCache()`)
 - Set of secondary IDs (`getSecIds()`)

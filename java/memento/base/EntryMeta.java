@@ -14,14 +14,20 @@ public class EntryMeta {
     }
 
     public static EntryMeta of(Object v, boolean noCache, IPersistentSet secIds) {
-        return noCache ? new NoCacheEntryMeta(v, secIds) : new EntryMeta(v, secIds);
+        return new EntryMeta(v, noCache, secIds);
     }
 
     protected final Object v;
+    protected final boolean noCache;
     protected final IPersistentSet secIds;
 
     public EntryMeta(Object v, IPersistentSet secIds) {
+        this(v, false, secIds);
+    }
+
+    public EntryMeta(Object v, boolean noCache, IPersistentSet secIds) {
         this.v = v;
+        this.noCache = noCache;
         this.secIds = (secIds == null || secIds.count() == 0) ? PersistentHashSet.EMPTY : secIds;
     }
 
@@ -30,7 +36,7 @@ public class EntryMeta {
     }
 
     public boolean isNoCache() {
-        return false;
+        return noCache;
     }
 
     public IPersistentSet getSecIds() {
@@ -46,33 +52,22 @@ public class EntryMeta {
         if (this == o) return true;
         if (!(o instanceof EntryMeta) || o instanceof CacheEntry) return false;
         EntryMeta entryMeta = (EntryMeta) o;
-        return isNoCache() == entryMeta.isNoCache()
+        return noCache == entryMeta.noCache
                 && Objects.equals(v, entryMeta.v)
                 && secIds.equals(entryMeta.secIds);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(v, isNoCache(), secIds);
+        return Objects.hash(v, noCache, secIds);
     }
 
     @Override
     public String toString() {
         return "EntryMeta{" +
                 "v=" + v +
-                ", noCache=" + isNoCache() +
+                ", noCache=" + noCache +
                 ", secIds=" + secIds +
                 '}';
-    }
-
-    private static final class NoCacheEntryMeta extends EntryMeta {
-        private NoCacheEntryMeta(Object v, IPersistentSet secIds) {
-            super(v, secIds);
-        }
-
-        @Override
-        public boolean isNoCache() {
-            return true;
-        }
     }
 }

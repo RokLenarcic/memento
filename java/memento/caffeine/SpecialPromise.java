@@ -49,6 +49,10 @@ public class SpecialPromise {
         this.timelineStart = start;
     }
 
+    long getEpoch() {
+        return epoch;
+    }
+
     /**
      * Claim ownership of the load. Returns true exactly once, on the thread that created
      * this promise. Subsequent calls on the same thread (recursive load) or other threads
@@ -140,32 +144,6 @@ public class SpecialPromise {
             }
         } while (!RESULT.compareAndSet(this, current, alt));
         return true;
-    }
-
-    /**
-     * Non-blocking availability probe used by if-cached/as-map style callers.
-     * <p>
-     * Returns {@link EntryMeta#absent} when the promise is still pending, was
-     * invalidated, has not published a result, or completed with an exception.
-     * Unlike {@link #await(Object)}, this method never propagates loader
-     * exceptions: callers are asking whether a usable cached value is available
-     * right now, not joining the load.
-     */
-    public Object getNow() {
-        Object r;
-        if (d.getCount() != 0) {
-            return EntryMeta.absent;
-        }
-        if ((r = result) instanceof AltResult) {
-            Throwable x = ((AltResult) r).value;
-            if (x == null) {
-                return null;
-            } else {
-                return EntryMeta.absent;
-            }
-        } else {
-            return r == null ? EntryMeta.absent : r;
-        }
     }
 
     void invalidate() {

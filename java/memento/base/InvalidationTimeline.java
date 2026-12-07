@@ -1,15 +1,10 @@
 package memento.base;
 
 import clojure.lang.IPersistentMap;
-import clojure.lang.IPersistentSet;
 import clojure.lang.ITransientSet;
-import clojure.lang.PersistentArrayMap;
+import clojure.lang.PersistentHashMap;
 import clojure.lang.PersistentHashSet;
-import clojure.lang.Util;
 
-import java.util.AbstractSet;
-import java.util.Collections;
-import java.util.Iterator;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -52,7 +47,7 @@ public final class InvalidationTimeline {
 
     public InvalidationTimeline() {
         this.quiescenceTimeoutNanos = DEFAULT_QUIESCENCE_TIMEOUT_NANOS;
-        tail = new Node(this, PersistentArrayMap.EMPTY, PersistentHashSet.EMPTY);
+        tail = new Node(this, PersistentHashMap.EMPTY, PersistentHashSet.EMPTY);
     }
 
     /** Create a timeline with a custom wait timeout, primarily for backend use and testing. */
@@ -64,7 +59,7 @@ public final class InvalidationTimeline {
         if (quiescenceTimeoutNanos <= 0) {
             throw new IllegalArgumentException("Quiescence timeout is too small");
         }
-        tail = new Node(this, PersistentArrayMap.EMPTY, PersistentHashSet.EMPTY);
+        tail = new Node(this, PersistentHashMap.EMPTY, PersistentHashSet.EMPTY);
     }
 
     /** Capture the start of an operation. */
@@ -204,46 +199,28 @@ public final class InvalidationTimeline {
         if (ids == null) {
             return PersistentHashSet.EMPTY;
         }
-        Iterator<?> it = ids.iterator();
-        if (!it.hasNext()) {
-            return PersistentHashSet.EMPTY;
+        if (ids instanceof PersistentHashSet) {
+            return (Set<?>) ids;
         }
-        Object first = it.next();
-        while (it.hasNext()) {
-            Object next = it.next();
-            if (!Util.equiv(first, next)) {
-                ITransientSet transientSet = (ITransientSet) PersistentHashSet.EMPTY.asTransient();
-                transientSet = (ITransientSet) transientSet.conj(first);
-                transientSet = (ITransientSet) transientSet.conj(next);
-                while (it.hasNext()) {
-                    transientSet = (ITransientSet) transientSet.conj(it.next());
-                }
-                return (Set<?>) transientSet.persistent();
-            }
+        ITransientSet transientSet = (ITransientSet) PersistentHashSet.EMPTY.asTransient();
+        for (Object id : ids) {
+            transientSet = (ITransientSet) transientSet.conj(id);
         }
-        return new SingleIdSet(first);
-    }
-
-    private static IPersistentMap updateSingleActiveId(IPersistentMap activeIds, Object id, boolean starting) {
-        long count = ((Number) activeIds.valAt(id, 0L)).longValue();
-        if (starting) {
-            return activeIds.assoc(id, count + 1);
-        } else if (count <= 1) {
-            IPersistentMap updated = activeIds.without(id);
-            return updated.count() == 0 ? PersistentArrayMap.EMPTY : updated;
-        } else {
-            return activeIds.assoc(id, count - 1);
-        }
+        return (Set<?>) transientSet.persistent();
     }
 
     private static IPersistentMap updateActiveIds(IPersistentMap activeIds, Set<?> ids,
-                                                   boolean starting) {
-        if (ids instanceof SingleIdSet) {
-            return updateSingleActiveId(activeIds, ((SingleIdSet) ids).id, starting);
-        }
+                                                  boolean starting) {
         IPersistentMap updated = activeIds;
         for (Object id : ids) {
-            updated = updateSingleActiveId(updated, id, starting);
+            long count = ((Number) updated.valAt(id, 0L)).longValue();
+            if (starting) {
+                updated = updated.assoc(id, count + 1);
+            } else if (count <= 1) {
+                updated = updated.without(id);
+            } else {
+                updated = updated.assoc(id, count - 1);
+            }
         }
         return updated;
     }
@@ -252,19 +229,7 @@ public final class InvalidationTimeline {
         if (startedIds.isEmpty() || ids.isEmpty()) {
             return false;
         }
-        if (startedIds instanceof SingleIdSet) {
-            Object target = ((SingleIdSet) startedIds).id;
-            if (ids instanceof IPersistentSet) {
-                return ids.contains(target);
-            }
-            for (Object id : ids) {
-                if (Util.equiv(target, id)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (ids instanceof IPersistentSet && startedIds.size() <= ids.size()) {
+        if (ids instanceof PersistentHashSet && startedIds.size() <= ids.size()) {
             for (Object id : startedIds) {
                 if (ids.contains(id)) {
                     return true;
@@ -278,34 +243,6 @@ public final class InvalidationTimeline {
             }
         }
         return false;
-    }
-
-    private static final class SingleIdSet extends AbstractSet<Object> {
-        private final Object id;
-
-        private SingleIdSet(Object id) {
-            this.id = id;
-        }
-
-        @Override
-        public int size() {
-            return 1;
-        }
-
-        @Override
-        public boolean isEmpty() {
-            return false;
-        }
-
-        @Override
-        public boolean contains(Object o) {
-            return Util.equiv(id, o);
-        }
-
-        @Override
-        public Iterator<Object> iterator() {
-            return Collections.singleton(id).iterator();
-        }
     }
 
     private static final class Node implements Operation {

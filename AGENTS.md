@@ -45,8 +45,7 @@ memento/
 │   │   ├── IMountPoint.java
 │   │   ├── Cached.java    # Marker interface for cached fns
 │   │   ├── CachedFn.java
-│   │   ├── CachedMultiFn.java
-│   │   └── WrappedFn.java
+│   │   └── CachedMultiFn.java
 │   ├── caffeine/          # Caffeine implementation
 │   │   ├── CaffeineCache_.java
 │   │   ├── Expiry.java
@@ -233,6 +232,7 @@ Clojure is used for:
 
 ### Concurrency
 - Concurrent calls join one load per key while its `SpecialPromise` remains in the cache.
+- Caffeine `memo-add!` and `load-data` intentionally override in-flight and completed loads, even loads that started after the manual batch. Write epochs still enforce clears; see [Manually Adding Cache Entries](doc/invalidation.md#manually-adding-cache-entries).
 - Invalidation can discard an overlapping load and make callers retry.
 - `InvalidationTimeline` tracks secondary-ID lockouts, including those that start and finish during a load.
 - Invalidation interrupts an in-flight loader when it finds its promise. For a first load with result-derived IDs, the timeline detects the overlap when the result is ready.

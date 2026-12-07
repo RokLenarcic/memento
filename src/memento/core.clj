@@ -166,7 +166,8 @@
   f)
 
 (defn as-map
-  "Return a map of the cached entries for a memoized function or Var."
+  "Return a map of the stored entries for a memoized function or Var.
+   Caffeine includes entries under a secondary-ID lockout until they are invalidated."
   [f]
   (when-let [^IMountPoint mp (mount/mount-point f)] (.asMap mp)))
 

@@ -163,6 +163,9 @@ You can also incorporate closure data into the ID to create separate entry pools
 
 This works for vars too — nothing prevents you from setting an explicit ID on a var-backed function.
 
+If you repeatedly create and clear anonymous memoized functions in a shared Caffeine cache, see
+[how function clears retain IDs](invalidation.md#clear-all-entries-for-a-function).
+
 ### `mc/key-fn`
 
 Transform the argument list into a cache key. Useful when some arguments shouldn't affect caching.
