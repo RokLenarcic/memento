@@ -5,10 +5,12 @@
    duration, controlled by an implementation of the memento.caffeine.Expiry
    interface."
   (:require [clojure.test :refer :all]
+            [memento.caffeine :as caffeine]
             [memento.core :as m]
             [memento.config :as mc]
             [memento.caffeine.config :as mcc])
-  (:import (memento.caffeine Expiry)))
+  (:import (memento.base CacheKey)
+           (memento.caffeine Expiry)))
 
 (def inf
   "Base caffeine cache config with no size or time limits."
@@ -437,7 +439,36 @@
       (advance-ms! now 1500)
       (is (= {'(:a) :a} (m/as-map c)))
       (advance-ms! now 2100)
-      (is (= {} (m/as-map c))))))
+       (is (= {} (m/as-map c))))))
+
+(deftest reading-an-entry-with-default-fade-refreshes-its-expiry-test
+  (let [defaults (reify Expiry
+                   (ttl [_ _ _ _] nil)
+                   (fade [_ _ _ _] nil))
+        [now conf] (with-ticker (assoc inf mc/ttl [2 :s] mc/fade [5 :s] mcc/expiry defaults))
+        calls (atom 0)
+        c (m/memo (fn [_] (swap! calls inc)) conf)]
+    (c :refreshed)
+    (c :untouched)
+    (advance-ms! now 1500)
+    (is (= 1 (c :refreshed)))
+    (advance-ms! now 1000)
+    (is (= [{[:refreshed] 1} 2] [(m/as-map c) @calls]))
+    (advance-ms! now 4100)
+    (is (= {} (m/as-map c)))))
+
+(deftest create-expiry-without-conf-test
+  (let [seen (atom nil)
+        expiry (caffeine/create-expiry [2 :s] [5 :s]
+                                       (reify Expiry
+                                         (ttl [_ conf args value]
+                                           (reset! seen [conf args value])
+                                           nil)
+                                         (fade [_ _ _ _] nil)))]
+    (is (= [2000000000 [{} [:key] :value]]
+           [(.expireAfterCreate ^com.github.benmanes.caffeine.cache.Expiry expiry
+                                (CacheKey. ::expiry [:key]) :value 0)
+            @seen]))))
 
 (deftest expiry-and-ret-ex-fn-both-throw-does-not-leak-value-to-joiner-test
   (testing "When replace() throws from Expiry after deliver() and ret-ex-fn also throws, joiners retry instead of observing the uncached value"

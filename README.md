@@ -242,6 +242,15 @@ Disable all caching globally (for testing or debugging) via JVM property:
 java -Dmemento.enabled=false ...
 ```
 
+## Test Coverage
+
+Run `clj -T:build coverage` to measure Java and Clojure coverage with the existing test suite. The task prints coverage summaries and writes source-level HTML reports:
+
+- Java (JaCoCo): `target/coverage/java/index.html`
+- Clojure (Cloverage): `target/coverage/clojure/index.html`
+
+Use `clj -T:build coverage-java` or `clj -T:build coverage-clj` to generate just one report. Coverage does not enforce minimum percentages.
+
 ## License
 
 Copyright 2020-2026 Rok Lenarcic. Licensed under the MIT License.

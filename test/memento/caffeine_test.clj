@@ -10,7 +10,7 @@
            (java.lang.ref Reference)
            (java.util AbstractMap ArrayList HashSet)
            (java.util.concurrent Executor)
-           (memento.base CacheKey Durations Segment)
+            (memento.base CacheEntry CacheKey Durations EntryMeta Segment)
            (memento.caffeine CaffeineCache_ Expiry)))
 
 (deftest cache-builder-options-test
@@ -247,6 +247,51 @@
         (to-data cache)
         {[::export [1]] :value}))))
 
+(deftest empty-batches-preserve-existing-entries-test
+  (doseq [cache-type [mc/caffeine mc/lite]]
+    (let [conf {mc/type cache-type}
+          f (m/memo identity {mc/id ::empty-batches} conf)
+          cache (m/active-cache f)]
+      (f :key)
+      (is (= [true true true conf {[:key] :key}]
+             [(identical? f (m/memo-add! f {}))
+              (identical? cache (load-data cache {}))
+              (identical? cache (load-data cache nil))
+              (b/conf cache) (m/as-map f)])))))
+
+(deftest lite-cache-imports-and-adds-entries-without-indexing-test
+  (let [cache (m/create {mc/type mc/lite})
+        f (m/bind identity {mc/id ::lite-writes} cache)]
+    (m/memo-add! f {[:added] (m/with-sec-id :manual ::lite-writes)})
+    (load-data cache {[::lite-writes [:imported] #{::lite-writes}] :imported})
+    (m/memo-clear-sec-id! ::lite-writes)
+    (is (= [[:manual :imported] {[:added] :manual [:imported] :imported}
+            {[::lite-writes [:added] #{::lite-writes}] :manual
+             [::lite-writes [:imported] #{::lite-writes}] :imported}]
+           [[(f :added) (f :imported)] (m/as-map f) (to-data cache)]))))
+
+(deftest caffeine-constructor-without-configuration-test
+  (let [cache (CaffeineCache_. nil (conf->builder {}) true)
+        f (m/bind inc {} cache)]
+    (is (= [{} 2 {[1] 2}] [(b/conf cache) (f 1) (m/as-map f)]))))
+
+(deftest load-data-rejects-unsupported-caches-test
+  (are [cache] (thrown-with-msg? IllegalArgumentException #"expects a Caffeine, Lite, or no-op cache"
+                                 (load-data cache {}))
+    nil
+    (m/create (m/tiered {mc/type mc/caffeine} {mc/type mc/caffeine}))))
+
+(deftest do-not-cache-transformation-preserves-secondary-ids-test
+  (let [cache (m/create {mc/type mc/caffeine
+                         mc/ret-fn (fn [_ value] (m/do-not-cache (inc value)))})
+        f (m/bind #(m/with-sec-id % ::original) {} cache)
+        segment (.segment ^memento.mount.IMountPoint f)
+        ^EntryMeta result (b/cached cache segment '(1))]
+    (is (= [2 true #{::original} {}]
+           [(.getV result) (.isNoCache result) (.getSecIds result) (m/as-map f)]))
+    (is (thrown-with-msg? IllegalArgumentException #"No-cache results are not stored cache entries"
+                          (CacheEntry/fromResult result 0)))))
+
 (deftest load-data-with-java-secondary-ids-test
   (let [cache (m/create {mc/type mc/caffeine})
         java-key (ArrayList. [::java-export [1] (HashSet. [::java-secondary-id])])]
@@ -479,7 +524,8 @@
     (is (= [{} {} {} :missing] (inspect)))))
 
 (deftest inspection-skips-a-cleared-entry-still-in-the-storage-map-test
-  (let [f (m/memo identity {mc/type mc/caffeine mc/id ::stale-inspection})
+  (let [calls (atom 0)
+        f (m/memo (fn [_] (swap! calls inc)) {mc/type mc/caffeine mc/id ::stale-inspection})
         ^CaffeineCache_ cache (m/active-cache f)
         key (CacheKey. ::stale-inspection [1])]
     (f 1)
@@ -489,7 +535,11 @@
       (.put (.rawMap cache) key old-entry)
       (is (= [{} {} {} :missing]
              [(m/as-map f) (b/as-map cache) (to-data cache)
-              (m/if-cached [value (f 1)] value :missing)])))))
+              (m/if-cached [value (f 1)] value :missing)]))
+      ;; The probe removes the stale entry; reinsert it to exercise a normal read.
+      (.put (.rawMap cache) key old-entry)
+      (is (= [2 {[1] 2} false]
+             [(f 1) (m/as-map f) (identical? old-entry (.get (.rawMap cache) key))])))))
 
 (deftest inspection-skips-a-do-not-cache-load-test
   (let [started (promise)
@@ -562,6 +612,9 @@
     0 0
     2000000000 2
     5000000 [5 :ms]
+    5000000 (list (int 5) :ms)
+    5000000 [(short 5) :ms]
+    5000000 [(byte 5) :ms]
     120000000000 [2 :m]
     Long/MAX_VALUE [(bigint Long/MAX_VALUE) :ns]
     Long/MAX_VALUE [(biginteger Long/MAX_VALUE) :ns]
@@ -589,3 +642,46 @@
     []
     nil
     "5s"))
+
+(deftest cache-key-equality-test
+  (let [key (CacheKey. "Aa" [(int 1)])
+        equivalent (CacheKey. "Aa" (list (long 1)))
+        collision (CacheKey. "BB" [1])]
+    (is (= (.hashCode key) (.hashCode equivalent) (.hashCode collision)))
+    (are [other] (.equals key other)
+      key
+      equivalent)
+    (are [other] (not (.equals key other))
+      nil
+      "Aa"
+      collision
+      (CacheKey. "Aa" [2]))))
+
+(deftest entry-meta-equality-and-storage-identity-test
+  (let [^EntryMeta result (m/with-sec-id :value :id)
+        equivalent (EntryMeta/of :value false #{:id})
+        stored (CacheEntry/fromResult result 1)
+        other-stored (CacheEntry/fromResult result 1)]
+    (is (= (.hashCode result) (.hashCode equivalent)))
+    (are [other] (.equals result other)
+      result
+      equivalent)
+    (are [other] (not (.equals result other))
+      nil
+      stored
+      (m/do-not-cache result)
+      (m/with-sec-id :other-value :id)
+      (m/with-sec-id :value :other-id))
+    (is (= [true false false] [(.equals stored stored) (.equals stored result) (.equals stored other-stored)]))))
+
+(deftest merging-entry-metadata-test
+  (let [^EntryMeta uncached (m/do-not-cache :original)
+        tagged (m/with-sec-id :original :old)
+        new-tagged (EntryMeta/of :transformed false (sorted-set :new))]
+    (is (identical? uncached (m/do-not-cache uncached)))
+    (are [expected original transformed]
+      (let [^EntryMeta result (EntryMeta/merge original transformed)]
+        (= expected [(.getV result) (.isNoCache result) (.getSecIds result)]))
+      [:transformed true #{:new}] uncached new-tagged
+      [:transformed false #{:old :new}] tagged new-tagged
+      [:transformed false #{:old}] tagged (EntryMeta/of :transformed false nil))))

@@ -231,7 +231,13 @@
             :hash-eq (= (.hashCode s1) (.hashCode s2))
             :null-id-eq (.equals s-null-id (.withFn s-null-id dec))
             :equiv-id (.equals s-int s-long)
-            :equiv-hash (= (.hashCode s-int) (.hashCode s-long))}))))
+             :equiv-hash (= (.hashCode s-int) (.hashCode s-long))}))
+    (is (.equals s1 s1))
+    (are [other] (not (.equals s1 other))
+      nil
+      :seg
+      (Segment. inc vec :seg {})
+      (Segment. inc identity :other {}))))
 
 (deftest with-caches-preserves-newly-created-unrelated-tagged-fn-test
   (let [calls (atom 0)
@@ -284,7 +290,57 @@
              {:results (mapv odd-even [2 2 2])
               :calls @access-count
               :original (core/memo-unwrap odd-even)
-              :memoized (core/memoized? odd-even)})))))
+               :memoized (core/memoized? odd-even)})))))
+
+(deftest cached-multifn-method-management-test
+  (let [hierarchy (-> (make-hierarchy) (derive ::both ::left) (derive ::both ::right))
+        original (doto (MultiFn. "method-management" identity :default (atom hierarchy))
+                   (.addMethod ::left (constantly :left))
+                   (.addMethod ::right (constantly :right)))
+        f (core/memo original {mc/type mc/caffeine})]
+    (is (thrown-with-msg? IllegalArgumentException #"Multiple methods" (f ::both)))
+    (prefer-method f ::left ::right)
+    (is (= [{::left #{::right}} :left] [(prefers f) (f ::both)]))
+    (remove-method f ::left)
+    (core/memo-clear! f)
+    (is (= [#{::right} :right] [(set (keys (methods f))) (f ::both)]))))
+
+(deftest cached-functions-invoke-all-arities-test
+  (doseq [multimethod? [false true]]
+    (testing (if multimethod? "CachedMultiFn" "CachedFn")
+      (let [loads (atom [])
+            load-value (fn [& args] (swap! loads conj (vec args)) (vec args))
+            original (if multimethod?
+                       (doto (MultiFn. "all-arities" (constantly :default) :default (atom (make-hierarchy)))
+                         (.addMethod :default load-value))
+                       load-value)
+            f (core/memo original {mc/type mc/caffeine})]
+        (doseq [arity (range 22)]
+          (testing (str "arity " arity)
+            (let [args (vec (range arity))
+                  ;; Compile a direct call; `apply` bypasses the invoke overloads.
+                  invoke (eval `(fn [f#] (f# ~@args)))]
+              (is (= [args args args] [(invoke f) (invoke f) (apply f args)])))))
+        (is (= (mapv #(vec (range %)) (range 22)) @loads))))))
+
+(deftest cached-functions-meta-and-java-interop-test
+  (doseq [multimethod? [false true]]
+    (testing (if multimethod? "CachedMultiFn" "CachedFn")
+      (let [calls (atom 0)
+            load-value (fn [] (core/with-sec-id (swap! calls inc) ::interop))
+            original (if multimethod?
+                       (doto (MultiFn. "interop" (constantly :default) :default (atom (make-hierarchy)))
+                         (.addMethod :default load-value))
+                       load-value)
+            f (core/memo original {mc/type mc/caffeine})
+            copy (with-meta f {:label :copy})]
+        (.run ^Runnable copy)
+        (is (= {nil 1} (core/as-map f)))
+        (core/memo-clear! copy)
+        (is (= [nil {:label :copy} true true 2 2 2]
+               [(meta f) (meta copy) (identical? original (core/memo-unwrap copy))
+                (identical? (core/active-cache f) (core/active-cache copy))
+                (.call ^java.util.concurrent.Callable f) (copy) @calls]))))))
 
 (deftest empty-argument-sequence-test
   (doseq [multimethod? [false true]

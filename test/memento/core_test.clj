@@ -64,6 +64,29 @@
 
 (deftest test-memo (check-core-features #(memo % inf)))
 
+(deftest no-op-cache-test
+  (let [cache (create {mc/type mc/none})
+        calls (atom 0)
+        f (bind (fn [& args] [(swap! calls inc) (vec args)]) {} cache)
+        segment (.segment ^IMountPoint f)]
+    (is (none-cache? cache))
+    (is (= [[1 [:key]] [2 [:key]] :missing {} {} {mc/type mc/none}]
+           [(f :key) (f :key) (if-cached [v (f :key)] v :missing)
+            (as-map f) (b/as-map cache) (b/conf cache)]))
+    (is (every? #(identical? cache %)
+                [(b/invalidate cache segment)
+                 (b/invalidate cache segment '(:key))
+                 (memo-clear-cache! cache)
+                 (b/put-all cache segment {[:key] :seeded})]))
+    (is (= [[3 [:key]] {}] [(f :key) (as-map f)]))))
+
+(deftest invalid-cache-arguments-test
+  (are [form] (thrown-with-msg? IllegalArgumentException #"should implement memento.base.ICache" form)
+    (bind identity {} {})
+    (memo-clear-cache! nil))
+  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"passing meta key :memento.core/cache"
+                        (create {mc/cache (create inf)}))))
+
 (deftest test-lru
   (let [mine (memo identity (size< 2))]
     ;; First check that the basic memo behavior holds

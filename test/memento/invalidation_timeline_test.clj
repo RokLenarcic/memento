@@ -2,10 +2,23 @@
   (:require [clojure.test :refer [are deftest is testing]])
   (:import (java.util HashSet List Set)
            (java.util.concurrent TimeUnit)
-           (memento.base InvalidationTimeline)))
+            (memento.base InvalidationClock InvalidationTimeline InvalidationTimeline$Operation)))
 
 (defn- java-set [& values]
   (if (seq values) (HashSet. values) (HashSet.)))
+
+(deftest foreign-epoch-only-advances-invalidation-clock-test
+  (let [foreign-epoch (+ (InvalidationClock/current) 1000)]
+    (InvalidationClock/foreignUpdate foreign-epoch)
+    (let [advanced (InvalidationClock/current)]
+      (InvalidationClock/foreignUpdate (dec foreign-epoch))
+      (is (<= foreign-epoch advanced (InvalidationClock/current) (InvalidationClock/claimWriteEpoch))))))
+
+(deftest invalid-quiescence-timeout-test
+  (are [timeout] (thrown-with-msg? IllegalArgumentException #"must be positive"
+                                   (InvalidationTimeline. timeout TimeUnit/NANOSECONDS))
+    0
+    -1))
 
 (deftest invalidation-timeline-api-test
   (testing "detects invalidation active when an operation starts"
@@ -66,7 +79,16 @@
              {:dup-ids (.ids inv-dup)
               :dup-immutable (try (.add ^Set (.ids inv-dup) :x) false (catch UnsupportedOperationException _ true))
               :dup-matched (.invalidated timeline op3 (java-set (long 1)))}))))
-  (testing "rejects ending the same invalidation twice without corrupting overlapping counts"
+   (testing "does not invalidate disjoint IDs, regardless of the relative set sizes"
+     (let [timeline (InvalidationTimeline.)
+           operation (.startOperation timeline)
+           invalidation (.startInvalidation timeline [:a :b])]
+       (.endInvalidation timeline invalidation)
+       (are [ids] (false? (.invalidated timeline operation ids))
+         #{:x}
+         #{:x :y :z}
+         (java-set :x :y))))
+   (testing "rejects ending the same invalidation twice without corrupting overlapping counts"
     (let [timeline (InvalidationTimeline.)
           older (.startInvalidation timeline (List/of :a))
           newer (.startInvalidation timeline (List/of :a))]
@@ -76,7 +98,7 @@
       (is (.hasActiveInvalidation timeline (java-set :a)))
       (.endInvalidation timeline newer)
       (is (not (.hasActiveInvalidation timeline (java-set :a))))))
-  (testing "rejects handles from another timeline"
+   (testing "rejects handles from another timeline"
     (let [first-timeline (InvalidationTimeline.)
           second-timeline (InvalidationTimeline.)
           operation (.startOperation first-timeline)
@@ -85,7 +107,17 @@
                    (.invalidated second-timeline operation (java-set :a))))
       (is (thrown? IllegalArgumentException
                    (.endInvalidation second-timeline invalidation)))
-      (.endInvalidation first-timeline invalidation))))
+       (.endInvalidation first-timeline invalidation)))
+   (testing "ignores empty ID sets and rejects invalid handles"
+     (let [timeline (InvalidationTimeline.)
+           operation (.startOperation timeline)]
+       (are [ids] (false? (.invalidated timeline operation ids))
+         nil
+         #{})
+       (is (thrown-with-msg? IllegalArgumentException #"Operation belongs to a different timeline"
+                             (.invalidated timeline (reify InvalidationTimeline$Operation) #{:id})))
+       (is (thrown-with-msg? IllegalArgumentException #"Invalidation belongs to a different timeline"
+                             (.endInvalidation timeline nil))))))
 
 (deftest await-quiescent-test
   (testing "returns immediately when nothing is locked out"

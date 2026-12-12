@@ -253,6 +253,10 @@ clj -T:build test     # Clears stale compiled Memento classes, recompiles Java, 
 clj -X:test           # Runs tests (assumes Java is already compiled)
 ```
 
+Run `clj -T:build coverage` for Java and Clojure coverage reports, or use
+`coverage-java` or `coverage-clj` with the same build alias for a single report.
+See [Test Coverage](README.md#test-coverage) for report paths.
+
 Test coverage includes:
 - Basic memoization parity with `clojure.core/memoize`
 - Exception handling and retries

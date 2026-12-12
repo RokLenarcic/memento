@@ -4,7 +4,7 @@
             [memento.config :as mc]
             [memento.multi :as multi]
             [clojure.test :refer :all])
-  (:import (memento.base CacheKey EntryMeta ICache)))
+  (:import (memento.base CacheKey EntryMeta ICache Segment)))
 
 (def inf-cache {mc/type mc/caffeine})
 
@@ -239,9 +239,37 @@
 (deftest multi-cache-accessors-test
   (let [local (m/create inf-cache)
         up (m/create inf-cache)]
+    (m/memo-add! (m/bind identity {mc/id ::local} local) {[1] :local})
+    (m/memo-add! (m/bind identity {mc/id ::upstream} up) {[2] :upstream})
     (are [cfg] (let [mc-cache (m/create cfg)]
-                 (and (identical? local (multi/delegate mc-cache))
-                      (identical? up (multi/upstream mc-cache))))
+                 (= [true true cfg {[1] :local}]
+                    [(identical? local (multi/delegate mc-cache))
+                     (identical? up (multi/upstream mc-cache))
+                     (b/conf mc-cache) (as-map mc-cache)]))
       (m/tiered local up)
       (m/consulting local up)
       (m/daisy local up))))
+
+(deftest multi-cache-with-no-op-local-tier-test
+  (are [strategy upstream-entries]
+    (let [local (m/create {mc/type mc/none})
+          upstream (m/create inf-cache)
+          f (m/memo (fn [& xs] (vec xs)) {mc/id ::no-local} (strategy local upstream))]
+      (m/memo-add! (m/bind identity {mc/id ::no-local} upstream) {[1] :upstream})
+      (= [[] :upstream [2 3] {} upstream-entries]
+         [(f) (f 1) (f 2 3) (m/as-map f) (as-map upstream)]))
+    m/tiered {nil [] [1] :upstream [2 3] [2 3]}
+    m/consulting {[1] :upstream}))
+
+(deftest multi-cache-respects-a-segment-override-test
+  (let [local (m/create inf-cache)
+        upstream (m/create inf-cache)
+        cache (m/create (m/tiered local upstream))
+        calls (atom [])
+        load-value (fn [x] (swap! calls conj x) (* 2 x))
+        segment (proxy [Segment] [load-value identity ::custom-segment {}]
+                  (withFn [loader]
+                    (Segment. (fn [x] [:wrapped (loader x)]) identity ::custom-segment {})))]
+    (is (= [[:wrapped 6] [:wrapped 6] [3] {'(3) [:wrapped 6]} {'(3) 6}]
+           [(b/cached cache segment '(3)) (b/cached cache segment '(3)) @calls
+            (b/as-map local segment) (b/as-map upstream segment)]))))

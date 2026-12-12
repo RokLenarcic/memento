@@ -1,12 +1,15 @@
 (ns memento.secondary-index-test
   (:require [clojure.test :refer :all]
             [memento.base :as b]
+            [memento.caffeine :as caffeine]
             [memento.core :as m]
-            [memento.config :as mc])
+            [memento.config :as mc]
+            [memento.caffeine.config :as mcc])
   (:import (java.lang Thread$State)
            (java.lang.ref ReferenceQueue WeakReference)
-           (memento.base EntryMeta InvalidationTimeline)
-           (memento.caffeine SecondaryIndex SpecialPromise)))
+           (java.util.concurrent Executor)
+           (memento.base CacheKey EntryMeta InvalidationTimeline)
+           (memento.caffeine CaffeineCache_ Expiry SecondaryIndex SpecialPromise)))
 
 (def inf {mc/type mc/caffeine})
 
@@ -400,27 +403,28 @@
               [b/start-secondary-invalidation!
                b/finalize-invalidation!])))))
 
-(deftest repeated-invalidation-failure-instance-test
-  (let [failure (ex-info "shared failure" {})
-        first-type ::shared-failure-first
-        second-type ::shared-failure-second]
-    (try
-      (doseq [cache-type [first-type second-type]]
-        (.addMethod ^clojure.lang.MultiFn b/start-secondary-invalidation! cache-type
-                    (fn [_ _] :started))
-        (.addMethod ^clojure.lang.MultiFn b/finalize-invalidation! cache-type
-                    (fn [_ _ _ _] (throw failure))))
-      (is (= {:same true :suppressed []}
-             {:same (identical? failure
-                                (try
-                                  ((m/start-invalidation! :shared-failure) true)
-                                  (catch Throwable t t)))
-              :suppressed (vec (.getSuppressed failure))}))
-      (finally
-        (run! (fn [multifn]
-                (run! #(remove-method multifn %) [first-type second-type]))
-              [b/start-secondary-invalidation!
-               b/finalize-invalidation!])))))
+(deftest invalidation-backend-failures-test
+  (doseq [shared-failure? [false true]]
+    (testing (if shared-failure? "shared exception is not self-suppressed" "distinct exceptions are retained")
+      (let [first-failure (ex-info "first backend failure" {})
+            second-failure (if shared-failure? first-failure (ex-info "second backend failure" {}))
+            backends {::failure-first first-failure ::failure-second second-failure}
+            failures (atom [])]
+        (try
+          (doseq [[cache-type failure] backends]
+            (.addMethod ^clojure.lang.MultiFn b/start-secondary-invalidation! cache-type
+                        (fn [_ _] :started))
+            (.addMethod ^clojure.lang.MultiFn b/finalize-invalidation! cache-type
+                        (fn [_ _ _ _] (swap! failures conj failure) (throw failure))))
+          (let [thrown (try ((m/start-invalidation! ::backend-failure) true)
+                            (catch clojure.lang.ExceptionInfo e e))
+                [primary secondary] @failures]
+            (is (= [(set (vals backends)) primary (if shared-failure? [] [secondary])]
+                   [(set @failures) thrown (some-> ^Throwable thrown .getSuppressed vec)])))
+          (finally
+            (doseq [multifn [b/start-secondary-invalidation! b/finalize-invalidation!]
+                    cache-type (keys backends)]
+              (remove-method multifn cache-type))))))))
 
 (deftest invalidation-during-load-test
   (testing "secondary-ID invalidation during load does not store stale result"
@@ -673,4 +677,284 @@
                     :joiner (deref joiner 5000 :timeout)
                     :map (m/as-map c)
                     :calls @calls})))
+           (finally (deliver release true)))))))
+
+(deftest concurrent-joiner-receives-nil-or-loader-exception-test
+  (doseq [outcome [:nil :exception :mapped-exception :throwing-handler]]
+    (testing (str outcome)
+      (let [calls (atom 0)
+            started (promise)
+            release (promise)
+            failure (ex-info "loader failure" {})
+            mapped (ex-info "mapped failure" {})
+            conf (case outcome
+                   :mapped-exception (assoc inf mc/ret-ex-fn (fn [_ _] mapped))
+                   :throwing-handler (assoc inf mc/ret-ex-fn (fn [_ _] (throw mapped)))
+                   inf)
+            f (m/bind (fn []
+                        (if (= 1 (swap! calls inc))
+                          (do (deliver started true)
+                              @release
+                              (when-not (= outcome :nil) (throw failure)))
+                          :recovered))
+                      {} (m/create conf))
+            read-result #(try (f) (catch clojure.lang.ExceptionInfo e e))
+            loader (future (read-result))]
+        (try
+          (is (true? (deref started 5000 :timeout)))
+          (let [[thread joiner] (call-in-background read-result)]
+            (is (await-load thread))
+            (deliver release true)
+            (is (= (case outcome
+                     :nil [nil nil {nil nil} nil 1]
+                     :exception [failure failure {} :recovered 2]
+                     :mapped-exception [mapped mapped {} :recovered 2]
+                     :throwing-handler [mapped :recovered {nil :recovered} :recovered 2])
+                   [(deref loader 5000 :timeout) (deref joiner 5000 :timeout)
+                    (m/as-map f) (f) @calls])))
           (finally (deliver release true)))))))
+
+(deftest interrupting-cache-waiters-test
+  (testing "interrupting a single-flight joiner leaves the loader and its result intact"
+    (let [started (promise)
+          release (promise)
+          f (m/memo #(do (deliver started true) @release :loaded) inf)
+          loader (future (f))]
+      (try
+        (is (true? (deref started 5000 :timeout)))
+        (let [[thread joiner] (call-in-background #(try (f) (catch InterruptedException _ :interrupted)))]
+          (when (is (await-load thread))
+            (.interrupt ^Thread @thread))
+          (is (= :interrupted (deref joiner 5000 :timeout))))
+        (finally (deliver release true)))
+      (is (= [:loaded {nil :loaded}] [(deref loader 5000 :timeout) (m/as-map f)]))))
+  (testing "a reader parked by a secondary-ID lockout is interruptible"
+    (let [calls (atom 0)
+          f (m/memo #(m/with-sec-id (swap! calls inc) ::interrupted-reader) inf)]
+      (f)
+      (let [finish! (m/start-invalidation! ::interrupted-reader)]
+        (try
+          (let [[thread reader] (call-in-background #(try (f) (catch InterruptedException _ :interrupted)))]
+            (when (is (await-lockout thread))
+              (.interrupt ^Thread @thread))
+            (is (= :interrupted (deref reader 5000 :timeout))))
+          (finally (finish! false))))
+      (is (= [1 1 {nil 1}] [(f) @calls (m/as-map f)])))))
+
+(deftest secondary-clear-cancels-the-indexed-promise-test
+  (let [publishing (promise)
+        release (promise)
+        interrupted (promise)
+        calls (atom 0)
+        f (m/memo #(m/with-sec-id (swap! calls inc) ::indexed-promise)
+                  (assoc inf mcc/weight< 100
+                         mcc/kv-weight (fn [_ _ value]
+                                         ;; Caffeine weighs the value after it is indexed,
+                                         ;; but before it replaces the promise in the map.
+                                         (when (= value 1)
+                                           (deliver publishing true)
+                                           (try
+                                             @release
+                                             (catch InterruptedException _ (deliver interrupted true))))
+                                         1)))
+        loader (future (f))]
+    (try
+      (is (true? (deref publishing 5000 :timeout)))
+      (let [clear (future (m/memo-clear-sec-id! ::indexed-promise) :cleared)]
+        (is (= [:cleared true 2 2 {nil 2}]
+               [(deref clear 5000 :timeout) (deref interrupted 5000 :timeout)
+                (deref loader 5000 :timeout) @calls (m/as-map f)])))
+      (finally (deliver release true)))))
+
+(deftest segment-clear-during-load-publication-test
+  (doseq [expire-promise? [false true]]
+    (testing (if expire-promise? "promise expires before replacement" "replacement succeeds before the clear can sweep")
+      (let [now (atom 0)
+            calls (atom 0)
+            publishing (promise)
+            release (promise)
+            pause (fn [value]
+                    (when (= value 1) (deliver publishing true) @release))
+            expiry (reify Expiry
+                     (ttl [_ _ _ value] (pause value) [60 :s])
+                     (fade [_ _ _ _] nil))
+            conf (if expire-promise?
+                   (assoc inf mc/ttl [1 :s] mcc/ticker #(deref now) mcc/weight< 100
+                          mcc/kv-weight (fn [_ _ value] (pause value) 1))
+                   (assoc inf mcc/expiry expiry))
+            f (m/memo #(swap! calls inc) (assoc conf mc/id ::publishing))
+            ^CaffeineCache_ cache (m/active-cache f)
+            loader (future (f))]
+        (try
+          (is (true? (deref publishing 5000 :timeout)))
+          (when expire-promise?
+            (reset! now 2000000000)
+            (is (nil? (.get (.rawMap cache) (CacheKey. ::publishing nil)))))
+          (let [[thread clearing] (call-in-background #(do (m/memo-clear! f) :cleared))]
+            (if expire-promise?
+              (is (= :cleared (deref clearing 5000 :timeout)))
+              ;; The clear has recorded its epoch and is waiting on the replacement.
+              (is (await-parked thread CaffeineCache_ "invalidateObservedEntry" Thread$State/BLOCKED)))
+            (deliver release true)
+            (is (= [2 :cleared 2 {nil 2}]
+                   [(deref loader 5000 :timeout) (deref clearing 5000 :timeout)
+                    @calls (m/as-map f)])))
+          (finally (deliver release true)))))))
+
+(deftest segment-clear-retries-uncached-loads-test
+  (doseq [cache-type [mc/caffeine mc/lite]]
+    (testing (str cache-type)
+      (let [calls (atom 0)
+            removing (promise)
+            resume (promise)
+            first-load (promise)
+            conf {mc/type cache-type mc/ttl 60}
+            builder (doto (caffeine/conf->builder conf)
+                      (.executor (reify Executor
+                                   (execute [_ task]
+                                     (when (and (identical? (Thread/currentThread) (deref first-load 0 nil))
+                                                (not (realized? removing)))
+                                       ;; Removal has updated storage, but has not returned to the loader.
+                                       (deliver removing true)
+                                       @resume)
+                                     (.run ^Runnable task)))))
+            cache (CaffeineCache_. conf builder (= cache-type mc/caffeine))
+            f (m/bind (fn []
+                        (let [value (swap! calls inc)]
+                          (when (= value 1) (deliver first-load (Thread/currentThread)))
+                          (m/do-not-cache value)))
+                      {} cache)
+            loader (future (f))]
+        (try
+          (is (true? (deref removing 5000 :timeout)))
+          (m/memo-clear! f)
+          (deliver resume true)
+          (is (= [2 2 {}] [(deref loader 5000 :timeout) @calls (m/as-map f)]))
+          (finally (deliver resume true)))))))
+
+(deftest segment-clear-retries-when-an-exception-is-being-transformed-test
+  (let [calls (atom 0)
+        loading (promise)
+        fail-load (promise)
+        clear-thread (promise)
+        removed (promise)
+        finish-clear (promise)
+        mapping (promise)
+        finish-mapping (promise)
+        failure (ex-info "stale failure" {})
+        conf (assoc inf mc/ttl 60
+                    mc/ret-ex-fn (fn [_ error]
+                                   (deliver mapping error)
+                                   (try @finish-mapping (catch InterruptedException _ nil))
+                                   failure))
+        builder (doto (caffeine/conf->builder conf)
+                  (.executor (reify Executor
+                               (execute [_ task]
+                                 (when (and (identical? (Thread/currentThread) (deref clear-thread 0 nil))
+                                            (not (realized? removed)))
+                                   ;; The clear has removed the promise but has not invalidated it yet.
+                                   (deliver removed true)
+                                   @finish-clear)
+                                 (.run ^Runnable task)))))
+        f (m/bind (fn []
+                    (if (= 1 (swap! calls inc))
+                      (do (deliver loading true) @fail-load (throw failure))
+                      :fresh))
+                  {} (CaffeineCache_. conf builder true))
+        loader (future (f))]
+    (try
+      (is (true? (deref loading 5000 :timeout)))
+      (let [clearing (future
+                       (deliver clear-thread (Thread/currentThread))
+                       (m/memo-clear! f)
+                       :cleared)]
+        (is (true? (deref removed 5000 :timeout)))
+        (deliver fail-load true)
+        (is (identical? failure (deref mapping 5000 :timeout)))
+        (deliver finish-clear true)
+        (is (= :cleared (deref clearing 5000 :timeout)))
+        (deliver finish-mapping true)
+        (is (= [:fresh 2 {nil :fresh}] [(deref loader 5000 :timeout) @calls (m/as-map f)])))
+      (finally
+        (deliver fail-load true)
+        (deliver finish-clear true)
+        (deliver finish-mapping true)))))
+
+(deftest segment-clear-discards-an-overlapping-indexed-manual-write-test
+  (let [publishing (promise)
+        resume (promise)
+        expiry (reify Expiry
+                 (ttl [_ _ _ value]
+                   (when (= value :rejected)
+                     (deliver publishing true)
+                     @resume)
+                   [60 :s])
+                 (fade [_ _ _ _] nil))
+        ^CaffeineCache_ cache (m/create (assoc inf mcc/expiry expiry))
+        f (m/bind identity {mc/id ::rejected-manual} cache)
+        sibling (m/bind identity {mc/id ::retained-manual} cache)
+        sec-id ::shared-manual]
+    (m/memo-add! sibling {[:key] (m/with-sec-id :retained sec-id)})
+    (let [writer (future (m/memo-add! f {[:key] (m/with-sec-id :rejected sec-id)}) :done)]
+      (try
+        (is (true? (deref publishing 5000 :timeout)))
+        ;; The entry is not yet visible to the segment clear's sweep.
+        (m/memo-clear! f)
+        (deliver resume true)
+        (is (= [:done nil {} {[:key] :retained}]
+               [(deref writer 5000 :timeout)
+                (.get (.rawMap cache) (CacheKey. ::rejected-manual [:key]))
+                (m/as-map f) (m/as-map sibling)]))
+        (m/memo-clear-sec-id! sec-id)
+        (is (= {} (m/as-map sibling)))
+        (finally (deliver resume true))))))
+
+(deftest segment-clear-preserves-post-clear-epochs-test
+  (doseq [pending? [false true]]
+    (testing (if pending? "a newer pending load" "a newer completed entry")
+      (let [clear-thread (promise)
+            sweeping (promise)
+            sweep (promise)
+            loading (promise)
+            finish-load (promise)
+            calls (atom 0)
+            now (atom 0)
+            conf (assoc inf mc/ttl 1
+                        mcc/ticker (fn []
+                                     (when (and (identical? (Thread/currentThread) (deref clear-thread 0 nil))
+                                                (not (realized? sweeping)))
+                                       ;; The clear has taken its epoch and is about to read the iterator's first entry.
+                                       (deliver sweeping true)
+                                       @sweep)
+                                     @now))
+            builder (doto (caffeine/conf->builder conf)
+                      (.executor (reify Executor (execute [_ task] (.run ^Runnable task)))))
+            cache (CaffeineCache_. conf builder true)
+            f (m/bind (fn []
+                        (swap! calls inc)
+                        (deliver loading true)
+                        @finish-load
+                        :loaded)
+                      {} cache)]
+        (m/memo-add! f {[] :old})
+        (let [clearing (future (deliver clear-thread (Thread/currentThread)) (m/memo-clear! f) :cleared)]
+          (try
+            (is (true? (deref sweeping 5000 :timeout)))
+            (if pending?
+              (do
+                (reset! now 2000000000)
+                (let [loader (future (try (f) (catch InterruptedException _ :interrupted)))]
+                  (is (true? (deref loading 5000 :timeout)))
+                  (deliver sweep true)
+                  (is (= :cleared (deref clearing 5000 :timeout)))
+                  (deliver finish-load true)
+                  (is (= [:loaded 1 {nil :loaded}]
+                         [(deref loader 5000 :timeout) @calls (m/as-map f)]))))
+              (do
+                (m/memo-add! f {[] :new})
+                (deliver sweep true)
+                (is (= [:cleared :new] [(deref clearing 5000 :timeout)
+                                        (m/if-cached [value (f)] value :missing)]))))
+            (finally
+              (deliver sweep true)
+              (deliver finish-load true))))))))
