@@ -121,3 +121,39 @@
         (is (= :interrupted (deref joiner 5000 :timeout))))
       (finally (deliver release true)))
     (is (= [:loaded {nil :loaded}] [(deref loader 5000 :timeout) (m/as-map f)]))))
+
+(defn- invocation-frames [wrap]
+  (let [frames (atom nil)
+        user-fn (fn [x]
+                  (reset! frames (mapv (fn [^StackTraceElement e]
+                                         (str (.getClassName e) "." (.getMethodName e)))
+                                       (.getStackTrace (Thread/currentThread))))
+                  x)
+        f (wrap user-fn)]
+    (f 1)
+    (let [fs @frames
+          start (first (keep-indexed (fn [i s] (when (= "clojure.lang.AFn.applyToHelper" s) i)) fs))
+          end (first (keep-indexed (fn [i s] (when (= "memento.mount.CachedFn.invoke" s) i)) fs))]
+      (count (subvec fs start (inc end))))))
+
+(deftest cached-invocation-stack-depth-test
+  (let [pass-ret (fn [_ v] v)
+        pass-ex (fn [_ e] e)]
+    (is (= {:caffeine 4
+            :lite 4
+            :none 3
+            :ret-fn 8
+            :ret-ex-fn 8
+            :ret-fn+ret-ex-fn 8
+            :tiered 6
+            :consulting 5
+            :daisy 5}
+           {:caffeine (invocation-frames #(m/memo % inf))
+            :lite (invocation-frames #(m/memo % {mc/type mc/lite}))
+            :none (invocation-frames #(m/memo % {mc/type mc/none}))
+            :ret-fn (invocation-frames #(m/memo % (assoc inf mc/ret-fn pass-ret)))
+            :ret-ex-fn (invocation-frames #(m/memo % (assoc inf mc/ret-ex-fn pass-ex)))
+            :ret-fn+ret-ex-fn (invocation-frames #(m/memo % (assoc inf mc/ret-fn pass-ret mc/ret-ex-fn pass-ex)))
+            :tiered (invocation-frames #(m/memo % {} (m/tiered inf inf)))
+            :consulting (invocation-frames #(m/memo % {} (m/consulting inf inf)))
+            :daisy (invocation-frames #(m/memo % {} (m/daisy inf inf)))}))))

@@ -73,17 +73,21 @@ public final class SecondaryIndex {
         return timeline.startInvalidation(ids);
     }
 
+    private static void invalidateEntries(Set<IndexEntry> entries) {
+        for (IndexEntry pointer : entries) {
+            CaffeineCache_ cache = pointer.cache.get();
+            IndexedCacheEntry entry = pointer.get();
+            if (cache != null && entry != null) {
+                cache.invalidateIndexed(entry.getKey(), entry.getWriteEpoch());
+            }
+        }
+    }
+
     public void invalidate(InvalidationTimeline.Invalidation invalidation) {
         for (Object id : invalidation.ids()) {
             Set<IndexEntry> entries = lookup.remove(lookupKey(id));
             if (entries != null) {
-                for (IndexEntry pointer : entries) {
-                    CaffeineCache_ cache = pointer.cache.get();
-                    IndexedCacheEntry entry = pointer.get();
-                    if (cache != null && entry != null) {
-                        cache.invalidateIndexed(entry.getKey(), entry.getWriteEpoch());
-                    }
-                }
+                invalidateEntries(entries);
             }
         }
     }

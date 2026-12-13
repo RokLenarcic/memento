@@ -47,6 +47,9 @@ public class CaffeineCache_ implements ICache {
         }
 
         long lastInvalidation(Object segmentId) {
+            if (latestEpoch == cacheEpoch) {
+                return cacheEpoch;
+            }
             // Only segment clears newer than cacheEpoch are retained.
             Long segmentEpoch = (Long) segmentEpochs.valAt(segmentId);
             return segmentEpoch == null ? cacheEpoch : segmentEpoch.longValue();
@@ -113,24 +116,28 @@ public class CaffeineCache_ implements ICache {
         return secondaryIndex && SecondaryIndex.INSTANCE.hasActiveInvalidation(secIds);
     }
 
+    private static BiFunction<Segment, ISeq, CacheKey> buildKeyFn(IFn keyFn) {
+        return keyFn == null
+                ? (segment, args) -> new CacheKey(segment.getId(), segment.getIdHash(), segment.getKeyFn().invoke(args))
+                : (segment, args) -> new CacheKey(segment.getId(), segment.getIdHash(), keyFn.invoke(segment.getKeyFn().invoke(args)));
+    }
+
     public CaffeineCache_(Caffeine<Object, Object> builder, final IFn keyFn, final IFn retFn, final IFn retExFn) {
-        this(PersistentHashMap.EMPTY, builder, keyFn, retFn, retExFn, true);
+        this.conf = PersistentHashMap.EMPTY;
+        this.keyFn = buildKeyFn(keyFn);
+        this.retFn = retFn;
+        this.retExFn = retExFn;
+        this.delegate = builder.build();
+        this.secondaryIndex = true;
+        this.promiseFactory = NEW_PROMISE_TRACKED;
     }
 
     public CaffeineCache_(IPersistentMap conf, Caffeine<Object, Object> builder, boolean secondaryIndex) {
-        this(conf, builder, (IFn) RT.get(conf, KEY_FN), (IFn) RT.get(conf, RET_FN),
-                (IFn) RT.get(conf, RET_EX_FN), secondaryIndex);
-    }
-
-    private CaffeineCache_(IPersistentMap conf, Caffeine<Object, Object> builder, IFn keyFn, IFn retFn,
-                           IFn retExFn, boolean secondaryIndex) {
         this.conf = conf == null ? PersistentHashMap.EMPTY : conf;
-        this.keyFn = keyFn == null ?
-                (segment, args) -> new CacheKey(segment.getId(), segment.getIdHash(), segment.getKeyFn().invoke(args)) :
-                (segment, args) -> new CacheKey(segment.getId(), segment.getIdHash(), keyFn.invoke(segment.getKeyFn().invoke(args)));
-        this.retFn = retFn;
+        this.keyFn = buildKeyFn((IFn) RT.get(this.conf, KEY_FN));
+        this.retFn = (IFn) RT.get(this.conf, RET_FN);
+        this.retExFn = (IFn) RT.get(this.conf, RET_EX_FN);
         this.delegate = builder.build();
-        this.retExFn = retExFn;
         this.secondaryIndex = secondaryIndex;
         this.promiseFactory = secondaryIndex ? NEW_PROMISE_TRACKED : NEW_PROMISE_LITE;
     }
@@ -171,114 +178,182 @@ public class CaffeineCache_ implements ICache {
         return cached(segment, args, null);
     }
 
+    private Object tryFastHit(CacheKey key, Object cached) {
+        if (!(cached instanceof CacheEntry)) {
+            return RETRY_LOAD;
+        }
+        CacheEntry entry = (CacheEntry) cached;
+        if (isInvalidated(key, entry.getWriteEpoch())) {
+            return RETRY_LOAD;
+        }
+        if (!entry.hasSecIds()) {
+            return entry.getV();
+        }
+        return lockedOut(entry.getSecIds()) ? RETRY_LOAD : entry;
+    }
+
     /**
      * Use a caller-supplied loader on a miss. A null loader uses the segment's own function.
      * Multi-caches use this overload so hits do not need a replacement segment or loader wrapper.
      */
     public Object cached(Segment segment, ISeq args, BiFunction<Segment, ISeq, Object> loader) {
         CacheKey key = keyFn.apply(segment, args);
-        Object cached = delegate.get(key, promiseFactory);
-        if (cached instanceof CacheEntry) {
-            CacheEntry entry = (CacheEntry) cached;
-            if (!isInvalidated(key, entry.getWriteEpoch())) {
-                if (!entry.hasSecIds()) {
-                    return entry.getV();
-                }
-                if (!lockedOut(entry.getSecIds())) {
-                    return entry;
-                }
-            }
+        Object current = delegate.get(key, promiseFactory);
+        Object hit = tryFastHit(key, current);
+        if (hit != RETRY_LOAD) {
+            return hit;
         }
-        return cachedSlow(segment, args, key, cached, loader);
+        IPersistentSet lockedOutIds = null;
+        while (true) {
+            Object acquired = acquireOrResolve(key, current, lockedOutIds);
+            if (!(acquired instanceof SpecialPromise)) {
+                return acquired;
+            }
+            SpecialPromise promise = (SpecialPromise) acquired;
+            try {
+                // Invoke directly here so helpers add no stack frames into user functions.
+                Object result;
+                if (loader == null) {
+                    IFn f = segment.getF();
+                    result = f instanceof RestFn ? f.applyTo(args) : AFn.applyToHelper(f, args);
+                } else {
+                    result = loader.apply(segment, args);
+                }
+                Object published = finishOwnedLoad(key, promise, args, result);
+                if (published != RETRY_LOAD) {
+                    return published;
+                }
+            } catch (Throwable t) {
+                handleLoadFailure(key, promise, args, t);
+            } finally {
+                promise.releaseResult();
+            }
+            lockedOutIds = promise.getRejectedLockoutIds();
+            current = null;
+        }
     }
 
-    private Object cachedSlow(Segment segment, ISeq args, CacheKey key, Object cached,
-                              BiFunction<Segment, ISeq, Object> loader) {
-        IPersistentSet lockedOutIds = null;
-        do {
-            if (cached == null) {
+    private static void awaitLockout(IPersistentSet lockedOutIds) {
+        // A secondary-ID lockout stays open for as long as the invalidating caller's
+        // underlying write takes. Retrying immediately would just lose again for that
+        // whole window, re-running the cached function every time, so wait it out.
+        try {
+            SecondaryIndex.INSTANCE.awaitQuiescent(lockedOutIds);
+        } catch (InterruptedException e) {
+            throw Util.sneakyThrow(e);
+        }
+    }
+
+    private IPersistentSet secondaryIdsForLockout(Object result) {
+        if (!secondaryIndex || !(result instanceof EntryMeta)) {
+            return null;
+        }
+        EntryMeta metadata = (EntryMeta) result;
+        return metadata.hasSecIds() ? metadata.getSecIds() : null;
+    }
+
+    private Object finishOwnedLoad(CacheKey key, SpecialPromise promise, ISeq args, Object result) {
+        if (retFn != null) {
+            result = transformResult(args, result);
+        }
+        Object published = publishLoad(key, promise, result);
+        if (published != RETRY_LOAD) {
+            return published;
+        }
+        delegate.asMap().remove(key, promise);
+        promise.reject(secondaryIdsForLockout(result));
+        return RETRY_LOAD;
+    }
+
+    private void handleLoadFailure(CacheKey key, SpecialPromise promise, ISeq args, Throwable t) {
+        delegate.asMap().remove(key, promise);
+        if (promise.isInvalid()) {
+            return;
+        }
+        Throwable delivered = transformException(promise, args, t);
+        if (promise.deliverException(delivered)) {
+            throw Util.sneakyThrow(delivered);
+        }
+    }
+
+    private Throwable transformException(SpecialPromise promise, ISeq args, Throwable t) {
+        try {
+            Throwable transformed = retExFn == null ? t : (Throwable) retExFn.invoke(args, t);
+            return transformed == null ? t : transformed;
+        } catch (Throwable retExFailure) {
+            promise.reject();
+            throw Util.sneakyThrow(retExFailure);
+        }
+    }
+
+    private Object awaitJoiner(CacheKey key, SpecialPromise promise) {
+        // join into ongoing load (or detect same-thread recursion)
+        Object ret = promise.await(key);
+        if (ret != EntryMeta.absent && !isInvalidated(key, promise.getEpoch())) {
+            return ret;
+        }
+        return RETRY_LOAD;
+    }
+
+    private Object claimOrAwait(CacheKey key, SpecialPromise promise) {
+        if (!promise.claimLoad()) {
+            return awaitJoiner(key, promise);
+        }
+        if (!promise.isInvalid()) {
+            return promise;
+        }
+        promise.releaseResult();
+        return RETRY_LOAD;
+    }
+
+    private Object resolveSlowEntry(CacheKey key, CacheEntry entry) {
+        if (isInvalidated(key, entry.getWriteEpoch())) {
+            delegate.asMap().remove(key, entry);
+            return RETRY_LOAD;
+        }
+        if (entry.hasSecIds() && lockedOut(entry.getSecIds())) {
+            // Leave the entry in place: the lockout may still end without
+            // invalidating. Wait it out and re-read rather than reloading blind.
+            return RETRY_LOAD;
+        }
+        return entryResult(entry);
+    }
+
+    private IPersistentSet nextLockout(CacheKey key, Object current) {
+        if (current instanceof SpecialPromise) {
+            return ((SpecialPromise) current).getRejectedLockoutIds();
+        }
+        CacheEntry entry = (CacheEntry) current;
+        return !isInvalidated(key, entry.getWriteEpoch()) && entry.hasSecIds() ? entry.getSecIds() : null;
+    }
+
+    private Object acquireOrResolve(CacheKey key, Object cached, IPersistentSet lockedOutIds) {
+        Object current = cached;
+        while (true) {
+            if (current == null) {
                 if (lockedOutIds != null) {
-                    // A secondary-ID lockout stays open for as long as the invalidating caller's
-                    // underlying write takes. Retrying immediately would just lose again for that
-                    // whole window, re-running the cached function every time, so wait it out.
-                    try {
-                        SecondaryIndex.INSTANCE.awaitQuiescent(lockedOutIds);
-                    } catch (InterruptedException e) {
-                        throw Util.sneakyThrow(e);
-                    }
+                    awaitLockout(lockedOutIds);
                     lockedOutIds = null;
                 }
-                cached = delegate.get(key, promiseFactory);
+                current = delegate.get(key, promiseFactory);
             }
-            Object current = cached;
-            cached = null;
-            if (current instanceof SpecialPromise) {
-                SpecialPromise promise = (SpecialPromise) current;
-                if (promise.claimLoad()) {
-                    try {
-                        if (promise.isInvalid()) {
-                            continue;
-                        }
-                        Object result;
-                        if (loader == null) {
-                            IFn f = segment.getF();
-                            result = f instanceof RestFn ? f.applyTo(args) : AFn.applyToHelper(f, args);
-                        } else {
-                            result = loader.apply(segment, args);
-                        }
-                        if (retFn != null) {
-                            result = transformResult(args, result);
-                        }
-                        Object published = publishLoad(key, promise, result);
-                        if (published != RETRY_LOAD) {
-                            return published;
-                        }
-                        delegate.asMap().remove(key, promise);
-                        if (secondaryIndex && result instanceof EntryMeta && ((EntryMeta) result).hasSecIds()) {
-                            lockedOutIds = ((EntryMeta) result).getSecIds();
-                        }
-                        promise.reject(lockedOutIds);
-                    } catch (Throwable t) {
-                        delegate.asMap().remove(key, promise);
-                        if (!promise.isInvalid()) {
-                            Throwable delivered;
-                            try {
-                                Throwable transformed = retExFn == null ? t : (Throwable) retExFn.invoke(args, t);
-                                delivered = transformed == null ? t : transformed;
-                            } catch (Throwable retExFailure) {
-                                promise.reject();
-                                throw Util.sneakyThrow(retExFailure);
-                            }
-                            if (promise.deliverException(delivered)) {
-                                throw Util.sneakyThrow(delivered);
-                            }
-                        }
-                    } finally {
-                        promise.releaseResult();
-                    }
-                } else {
-                    // join into ongoing load (or detect same-thread recursion)
-                    Object ret = promise.await(key);
-                    if (ret != EntryMeta.absent && !isInvalidated(key, promise.getEpoch())) {
-                        return ret;
-                    }
-                    lockedOutIds = promise.getRejectedLockoutIds();
-                }
-            } else {
-                CacheEntry entry = (CacheEntry) current;
-                if (isInvalidated(key, entry.getWriteEpoch())) {
-                    delegate.asMap().remove(key, entry);
-                    continue;
-                }
-                if (entry.hasSecIds() && lockedOut(entry.getSecIds())) {
-                    // Leave the entry in place: the lockout may still end without
-                    // invalidating. Wait it out and re-read rather than reloading blind.
-                    lockedOutIds = entry.getSecIds();
-                    continue;
-                }
-                return entryResult(entry);
+            Object outcome = current instanceof SpecialPromise
+                    ? claimOrAwait(key, (SpecialPromise) current)
+                    : resolveSlowEntry(key, (CacheEntry) current);
+            if (outcome != RETRY_LOAD) {
+                return outcome;
             }
-        } while (true);
+            lockedOutIds = nextLockout(key, current);
+            current = null;
+        }
+    }
+
+    private Object handleEvictedPromise(CacheKey key, SpecialPromise promise, CacheEntry entry, Object result) {
+        // Policy eviction can remove a promise without invalidating its result.
+        if (!promise.canReturnAfterEviction(result, lastInvalidation(key))) {
+            return RETRY_LOAD;
+        }
+        return entry == null || entry instanceof IndexedCacheEntry ? result : entryResult(entry);
     }
 
     private Object publishLoad(CacheKey key, SpecialPromise promise, Object result) {
@@ -288,20 +363,13 @@ public class CaffeineCache_ implements ICache {
         ConcurrentMap<CacheKey, Object> map = delegate.asMap();
         boolean keepIndex = false;
         try {
-            if (indexed != null) {
-                SecondaryIndex.INSTANCE.add(this, indexed);
-            }
+            registerIndexed(indexed);
             if (!promise.deliver(result, lastInvalidation(key))) {
                 return RETRY_LOAD;
             }
-            // Removing the promise completes a do-not-cache load without storing its result.
             boolean updated = entry == null ? map.remove(key, promise) : map.replace(key, promise, entry);
             if (!updated) {
-                // Policy eviction can remove a promise without invalidating its result.
-                if (!promise.canReturnAfterEviction(result, lastInvalidation(key))) {
-                    return RETRY_LOAD;
-                }
-                return entry == null || indexed != null ? result : entryResult(entry);
+                return handleEvictedPromise(key, promise, entry, result);
             }
             if (discardIfCleared(key, entry, epoch)) {
                 return RETRY_LOAD;
@@ -309,8 +377,8 @@ public class CaffeineCache_ implements ICache {
             keepIndex = true;
             return entry == null ? result : entryResult(entry);
         } finally {
-            if (indexed != null && !keepIndex) {
-                SecondaryIndex.INSTANCE.removeKeys(this, indexed);
+            if (!keepIndex) {
+                unregisterIndexed(indexed);
             }
         }
     }
@@ -389,6 +457,22 @@ public class CaffeineCache_ implements ICache {
         }
     }
 
+    private static Object invalidateIndexedMapping(Object value, long indexedEpoch) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof SpecialPromise) {
+            SpecialPromise promise = (SpecialPromise) value;
+            if (promise.getEpoch() == indexedEpoch) {
+                promise.invalidate();
+                return null;
+            }
+        } else if (value instanceof CacheEntry && ((CacheEntry) value).getWriteEpoch() == indexedEpoch) {
+            return null;
+        }
+        throw KeepMapping.INSTANCE;
+    }
+
     /**
      * Drop the mapping a secondary-index entry points at.
      *
@@ -399,18 +483,7 @@ public class CaffeineCache_ implements ICache {
     public void invalidateIndexed(CacheKey key, long indexedEpoch) {
         try {
             // A prospective indexed write can be inside compute on a key that still looks absent.
-            delegate.asMap().compute(key, (ignored, value) -> {
-                if (value instanceof SpecialPromise
-                        && ((SpecialPromise) value).getEpoch() == indexedEpoch) {
-                    ((SpecialPromise) value).invalidate();
-                    return null;
-                }
-                if (value == null || (value instanceof CacheEntry
-                        && ((CacheEntry) value).getWriteEpoch() == indexedEpoch)) {
-                    return null;
-                }
-                throw KeepMapping.INSTANCE;
-            });
+            delegate.asMap().compute(key, (ignored, value) -> invalidateIndexedMapping(value, indexedEpoch));
         } catch (KeepMapping ignored) {
             // A different entry or an unrelated promise owns the key.
         }
@@ -482,86 +555,79 @@ public class CaffeineCache_ implements ICache {
         // Start tracking before validation so clears can still reject an overlapping import.
         InvalidationTimeline.Operation operation = secondaryIndex ? SecondaryIndex.INSTANCE.startOperation() : null;
         long writeEpoch = InvalidationClock.reserveWriteEpochs(count);
-        List<Map.Entry<CacheKey, Object>> entries = new ArrayList<>(count);
-        for (Map.Entry<?, ?> entry : map.entrySet()) {
-            Object rawKey = entry.getKey();
-            if (!(rawKey instanceof List)) {
-                throw new IllegalArgumentException("load-data keys must be lists of two or three elements");
-            }
-            List<?> keyParts = (List<?>) rawKey;
-            int keySize = keyParts.size();
-            if (keySize != 2 && keySize != 3) {
-                throw new IllegalArgumentException("load-data keys must have two or three elements, got " + keySize);
-            }
-            Object value = entry.getValue();
-            if (keySize == 3) {
-                value = EntryMeta.of(value, false, importSecondaryIds(keyParts.get(2)));
-            }
-            CacheKey key = new CacheKey(keyParts.get(0), keyParts.get(1));
-            entries.add(new AbstractMap.SimpleImmutableEntry<>(key, value));
-        }
-        for (Map.Entry<CacheKey, Object> entry : entries) {
+        for (Map.Entry<CacheKey, Object> entry : CaffeineImport.parseEntries(map)) {
             putEntry(entry.getKey(), entry.getValue(), writeEpoch, operation);
             writeEpoch++;
         }
     }
 
-    private static IPersistentSet importSecondaryIds(Object ids) {
-        if (ids instanceof IPersistentSet) {
-            return (IPersistentSet) ids;
+    private void registerIndexed(IndexedCacheEntry indexedEntry) {
+        if (indexedEntry != null) {
+            SecondaryIndex.INSTANCE.add(this, indexedEntry);
         }
-        if (ids instanceof Set) {
-            return PersistentHashSet.create(RT.seq(ids));
+    }
+
+    private void unregisterIndexed(IndexedCacheEntry indexedEntry) {
+        if (indexedEntry != null) {
+            SecondaryIndex.INSTANCE.removeKeys(this, indexedEntry);
         }
-        throw new IllegalArgumentException("load-data secondary IDs must be a Clojure or Java set");
+    }
+
+    private static void capturePromise(SpecialPromise[] slot, Object current) {
+        if (current instanceof SpecialPromise) {
+            slot[0] = (SpecialPromise) current;
+        }
+    }
+
+    private static void rejectIfPresent(SpecialPromise promise) {
+        if (promise != null) {
+            promise.reject();
+        }
     }
 
     private void putEntry(CacheKey key, Object result, long writeEpoch, InvalidationTimeline.Operation operation) {
-        EntryMeta metadata = result instanceof EntryMeta ? (EntryMeta) result : null;
-        InvalidationTimeline.Operation tracked = metadata != null && metadata.hasSecIds() ? operation : null;
-        if (manualWriteInvalidated(key, writeEpoch, tracked, metadata)) {
+        if (manualWriteInvalidated(key, result, writeEpoch, operation)) {
             return;
         }
         CacheEntry entry = newEntry(key, result, writeEpoch);
         IndexedCacheEntry indexedEntry = entry instanceof IndexedCacheEntry ? (IndexedCacheEntry) entry : null;
         SpecialPromise[] replaced = new SpecialPromise[1];
-        ConcurrentMap<CacheKey, Object> map = delegate.asMap();
         boolean installed = false;
         try {
-            if (indexedEntry != null) {
-                // Register before validation so a racing secondary-ID clear can find the write.
-                SecondaryIndex.INSTANCE.add(this, indexedEntry);
-            }
-            map.compute(key, (ignored, current) -> {
+            // Register before validation so a racing secondary-ID clear can find the write.
+            registerIndexed(indexedEntry);
+            delegate.asMap().compute(key, (ignored, current) -> {
                 // A manual write replaces the current mapping even if that load started later.
                 // The epoch check here enforces clears, not ordering between writes.
-                if (manualWriteInvalidated(key, writeEpoch, tracked, metadata)) {
+                if (manualWriteInvalidated(key, result, writeEpoch, operation)) {
                     throw KeepMapping.INSTANCE;
                 }
-                if (current instanceof SpecialPromise) {
-                    replaced[0] = (SpecialPromise) current;
-                }
+                capturePromise(replaced, current);
                 return entry;
             });
             // Expiry and weigher callbacks run after compute's remapping function and may fail.
             // Only suppress the load's result after the mapping has actually been changed.
-            if (replaced[0] != null) {
-                replaced[0].reject();
-            }
+            rejectIfPresent(replaced[0]);
             installed = entry == null || !discardIfCleared(key, entry, writeEpoch);
         } catch (KeepMapping ignored) {
             // A clear rejected the write before it changed the mapping.
         } finally {
-            if (!installed && indexedEntry != null) {
-                SecondaryIndex.INSTANCE.removeKeys(this, indexedEntry);
+            if (!installed) {
+                unregisterIndexed(indexedEntry);
             }
         }
     }
 
-    private boolean manualWriteInvalidated(CacheKey key, long writeEpoch,
-                                           InvalidationTimeline.Operation operation, EntryMeta metadata) {
-        return isInvalidated(key, writeEpoch)
-                || (operation != null && SecondaryIndex.INSTANCE.isInvalid(operation, metadata));
+    private boolean manualWriteInvalidated(CacheKey key, Object result, long writeEpoch,
+                                           InvalidationTimeline.Operation operation) {
+        if (isInvalidated(key, writeEpoch)) {
+            return true;
+        }
+        if (operation == null || !(result instanceof EntryMeta)) {
+            return false;
+        }
+        EntryMeta metadata = (EntryMeta) result;
+        return metadata.hasSecIds() && SecondaryIndex.INSTANCE.isInvalid(operation, metadata);
     }
 
     public static RemovalListener<CacheKey, Object> listener(IFn removalListener) {

@@ -91,38 +91,48 @@
     (.applyTo ^RestFn f args)
     (AFn/applyToHelper f args)))
 
+(defn- wrap-ret-ex [f ret-ex-fn]
+  (fn [& args]
+    (try (invoke-fn f args)
+         (catch Throwable t (throw ^Throwable (or (ret-ex-fn args t) t))))))
+
+(defn- wrap-ret-and-ex [f ret-fn ret-ex-fn]
+  (fn [& args]
+    (try (ret-fn args (invoke-fn f args))
+         (catch Throwable t (throw ^Throwable (or (ret-ex-fn args t) t))))))
+
 (defn wrap-fn
   [f ret-fn ret-ex-fn]
   (cond
-    (and ret-fn ret-ex-fn)
-    (fn [& args]
-      (try (ret-fn args (invoke-fn f args))
-           (catch Throwable t (throw ^Throwable (or (ret-ex-fn args t) t)))))
-    ret-fn
-    (fn [& args] (ret-fn args (invoke-fn f args)))
-    ret-ex-fn
-    (fn [& args]
-      (try (invoke-fn f args)
-           (catch Throwable t (throw ^Throwable (or (ret-ex-fn args t) t)))))
+    (and ret-fn ret-ex-fn) (wrap-ret-and-ex f ret-fn ret-ex-fn)
+    ret-fn (fn [& args] (ret-fn args (invoke-fn f args)))
+    ret-ex-fn (wrap-ret-ex f ret-ex-fn)
     :else f))
+
+(defn- wrap-key-fn* [base]
+  (if (instance? RestFn base)
+    (fn [args] (.applyTo ^RestFn base (seq args)))
+    (fn [args] (AFn/applyToHelper base (seq args)))))
+
+(defn- resolve-key-fn [mount-conf]
+  (or (config/key-fn mount-conf)
+      (some-> (config/key-fn* mount-conf) wrap-key-fn*)
+      identity))
+
+(defn- normalize-tags [raw-tags]
+  (cond
+    (nil? raw-tags) nil
+    (sequential? raw-tags) (when (seq raw-tags) (vec raw-tags))
+    :else [raw-tags]))
 
 (defn create-mount
   "Create mount record by specified map conf"
   [f cache mount-conf]
-  (let [key-fn (or (config/key-fn mount-conf)
-                   (when-let [base (config/key-fn* mount-conf)]
-                     (if (instance? RestFn base)
-                       (fn [args] (.applyTo ^RestFn base (seq args)))
-                       (fn [args] (AFn/applyToHelper base (seq args)))))
-                   identity)
+  (let [key-fn (resolve-key-fn mount-conf)
         evt-fn (or (config/evt-fn mount-conf) (fn [_ _] nil))
         f* (wrap-fn f (config/ret-fn mount-conf) (config/ret-ex-fn mount-conf))
         segment (Segment. f* key-fn (or (config/id mount-conf) f) mount-conf)
-        raw-tags (config/tags mount-conf)
-        wrapped-t (cond
-                    (nil? raw-tags) nil
-                    (sequential? raw-tags) (when (seq raw-tags) (vec raw-tags))
-                    :else [raw-tags])]
+        wrapped-t (normalize-tags (config/tags mount-conf))]
     (if wrapped-t
       (let [mp (->TaggedMountPoint wrapped-t segment evt-fn (atom cache))]
         (swap! tags assoc-cache-tags wrapped-t mp)
@@ -165,6 +175,50 @@
                (or (= ns-name "memento")
                     (.startsWith ns-name "memento.")))))))
 
+(defn- extract-root-conf [m]
+  (if (map? m)
+    (reduce-kv (fn [acc k v]
+                 (if (and (not= k config/cache)
+                          (not= k config/mount)
+                          (config-key? k))
+                   (assoc acc k v)
+                   acc))
+               {}
+               m)
+    {}))
+
+(defn- mount-only-key? [k]
+  (or (= k config/mount)
+      (and (isa? k ::conf) (not (isa? k shared-conf)))))
+
+(defn- resolve-cache-instance [root-cache explicit-cache]
+  (let [cache-only-keys (dissoc root-cache config/ttl config/fade)]
+    (when (seq cache-only-keys)
+      (throw (ex-info "Cannot combine an ICache instance in :memento.core/cache with cache configuration keys at metadata root"
+                      {:cache-keys (keys cache-only-keys)})))
+    explicit-cache))
+
+(defn- resolve-cache-map [root-config? root-cache explicit-cache]
+  (let [mount-only-keys (when root-config?
+                          (filterv mount-only-key? (keys explicit-cache)))]
+    (when (seq mount-only-keys)
+      (throw (ex-info (str "Move mount-only settings from :memento.core/cache to the metadata root: "
+                           (pr-str mount-only-keys))
+                      {:mount-keys mount-only-keys})))
+    (merge explicit-cache root-cache)))
+
+(defn- use-root-cache? [m root-config? explicit-cache]
+  (or (not (contains? m config/cache))
+      (and (not root-config?) (nil? explicit-cache))))
+
+(defn- resolve-explicit-cache [m root-config? root-cache explicit-cache]
+  (cond
+    (use-root-cache? m root-config? explicit-cache) (or root-cache {})
+    (instance? ICache explicit-cache) (resolve-cache-instance root-cache explicit-cache)
+    (map? explicit-cache) (resolve-cache-map root-config? root-cache explicit-cache)
+    :else (throw (ex-info ":memento.core/cache must be an ICache instance or a cache configuration map"
+                          {:value explicit-cache}))))
+
 (defn meta-confs
   "Returns [mount-conf cache-conf] extracted from a metadata map (e.g. var meta).
 
@@ -173,42 +227,16 @@
   mount and cache settings only in the legacy form without root settings or
   an explicit mount."
   [m]
-  (let [root-conf (into {} (filter (comp config-key? key)) (dissoc m config/cache config/mount))
-        root-config? (not (empty? root-conf))
+  (let [root-conf (extract-root-conf m)
+        root-config? (boolean (seq root-conf))
         explicit-mount (config/mount m)
-        explicit-cache (config/cache m)
-        cache-instance? (instance? ICache explicit-cache)]
-    (if (and (not root-config?) (not explicit-mount) (not cache-instance?))
-      (let [[mount-conf cache-conf] (split-conf explicit-cache)]
-        [(reify-mount-conf mount-conf) (or cache-conf {})])
+        explicit-cache (config/cache m)]
+    (if (or root-config? explicit-mount (instance? ICache explicit-cache))
       (let [[root-mount root-cache] (split-conf root-conf)
             mount-conf (merge (reify-mount-conf (or explicit-mount {})) root-mount)]
-        (cond
-          (or (not (contains? m config/cache))
-              (and (not root-config?) (nil? explicit-cache)))
-          [mount-conf (or root-cache {})]
-
-          cache-instance?
-          (let [cache-only-keys (dissoc root-cache config/ttl config/fade)]
-            (when (seq cache-only-keys)
-              (throw (ex-info "Cannot combine an ICache instance in :memento.core/cache with cache configuration keys at metadata root"
-                              {:cache-keys (keys cache-only-keys)})))
-            [mount-conf explicit-cache])
-
-          (map? explicit-cache)
-          (let [mount-only-keys (when root-config?
-                                  (filterv #(or (= % config/mount)
-                                                (and (isa? % ::conf) (not (isa? % shared-conf))))
-                                           (keys explicit-cache)))]
-            (when (seq mount-only-keys)
-              (throw (ex-info (str "Move mount-only settings from :memento.core/cache to the metadata root: "
-                                   (pr-str mount-only-keys))
-                              {:mount-keys mount-only-keys})))
-            [mount-conf (merge explicit-cache root-cache)])
-
-          :else
-          (throw (ex-info ":memento.core/cache must be an ICache instance or a cache configuration map"
-                          {:value explicit-cache})))))))
+        [mount-conf (resolve-explicit-cache m root-config? root-cache explicit-cache)])
+      (let [[mount-conf cache-conf] (split-conf explicit-cache)]
+        [(reify-mount-conf mount-conf) (or cache-conf {})]))))
 
 (def prim-tags "Type hints that produce primitive invoke interfaces." '#{long double})
 
@@ -245,40 +273,54 @@
            (some params-prim-hinted? arglists)
            (some params-prim-hinted? (init-fn-arglists init-form)))))))
 
+(defn- assert-no-prim-hints! [v f]
+  ;; The primitive IFn interfaces also expose hints hidden by overridden :arglists.
+  (when (or (prim-hinted? (meta v))
+            (some #(identical? IFn (.getDeclaringClass ^Class %)) (supers (class f))))
+    (throw (IllegalArgumentException.
+             (str "Cannot memoize " v
+                  ": primitive type hints are not supported on memoized functions")))))
+
+(defn- register-reload-guard [cache-mount]
+  (when (and config/reload-guards? (instance? TaggedMountPoint cache-mount))
+    (let [guard (Object.)]
+      (.register ^Cleaner @cleaner guard (->TagsUnloader cache-mount))
+      guard)))
+
+(defn- wrap-cached [fn-or-var mount-conf cache-mount reload-guard]
+  (let [original (if (instance? Cached fn-or-var) (.getOriginalFn ^Cached fn-or-var) fn-or-var)
+        m (meta fn-or-var)]
+    (if (instance? MultiFn fn-or-var)
+      (CachedMultiFn. (str (config/id mount-conf)) reload-guard cache-mount m original)
+      (CachedFn. reload-guard cache-mount m original))))
+
+(defn- seed-mount! [^Cached f mount-conf]
+  (when-let [seed (config/seed mount-conf)]
+    (when (seq seed)
+      (.addEntries (.getMp f) seed)))
+  f)
+
+(defn- bind-fn [f mount-conf cache]
+  (let [mount-conf (reify-mount-conf mount-conf)
+        stacking (if (instance? Cached f) (config/bind-mode mount-conf :new) :none)
+        bound (if (= :keep stacking)
+                f
+                (let [target (case stacking
+                               :new (.getOriginalFn ^Cached f)
+                               (:none :stack) f)
+                      cache-mount (create-mount target cache mount-conf)]
+                  (wrap-cached f mount-conf cache-mount (register-reload-guard cache-mount))))]
+    (seed-mount! bound mount-conf)))
+
 (defn bind
   "Bind a cache to a fn or var. Internal function."
   [fn-or-var mount-conf cache]
   (if (var? fn-or-var)
     (alter-var-root fn-or-var
                     (fn [f]
-                      ;; The primitive IFn interfaces also expose hints hidden by overridden :arglists.
-                      (when (or (prim-hinted? (meta fn-or-var))
-                                (some #(identical? IFn (.getDeclaringClass ^Class %)) (supers (class f))))
-                        (throw (IllegalArgumentException.
-                                 (str "Cannot memoize " fn-or-var
-                                      ": primitive type hints are not supported on memoized functions"))))
-                      (bind f (var-mount-conf fn-or-var mount-conf) cache)))
-    (let [mount-conf (reify-mount-conf mount-conf)
-          constructor (if (instance? MultiFn fn-or-var)
-                        #(CachedMultiFn. (str (config/id mount-conf)) %1 %2 %3 %4)
-                        #(CachedFn. %1 %2 %3 %4))
-          stacking (if (instance? Cached fn-or-var) (config/bind-mode mount-conf :new) :none)
-          ^IMountPoint cache-mount (case stacking
-                                     :new (create-mount (.getOriginalFn ^Cached fn-or-var) cache mount-conf)
-                                     :keep (.getMp ^Cached fn-or-var)
-                                     (:none :stack) (create-mount fn-or-var cache mount-conf))
-          reload-guard (when (and config/reload-guards? (instance? TaggedMountPoint cache-mount) (not= :keep stacking))
-                         (let [guard (Object.)]
-                           (.register ^Cleaner @cleaner guard (->TagsUnloader cache-mount))
-                           guard))
-          f (case stacking
-              :keep fn-or-var
-              (:new :stack) (constructor reload-guard cache-mount (meta fn-or-var) (.getOriginalFn ^Cached fn-or-var))
-              :none (constructor reload-guard cache-mount (meta fn-or-var) fn-or-var))]
-      (when-let [seed (config/seed mount-conf)]
-        (when (seq seed)
-          (.addEntries (.getMp ^Cached f) seed)))
-      f)))
+                      (assert-no-prim-hints! fn-or-var f)
+                      (bind-fn f (var-mount-conf fn-or-var mount-conf) cache)))
+    (bind-fn fn-or-var mount-conf cache)))
 
 (defn bind-var-fn
   "Binds a new cache to fn f, which is about to become the root of var v,

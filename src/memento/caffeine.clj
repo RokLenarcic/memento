@@ -5,7 +5,7 @@
   (:import (java.util.concurrent TimeUnit)
            (memento.base Durations CacheKey InvalidationTimeline$Invalidation)
            (com.github.benmanes.caffeine.cache Caffeine Weigher Ticker)
-           (memento.caffeine CaffeineCache_ SecondaryIndex SpecialPromise Expiry)))
+           (memento.caffeine CaffeineCache_ SecondaryIndex SpecialPromise Expiry VariableExpiry)))
 
 (defn create-expiry
   "Creates a Caffeine variable Expiry delegating to a memento.caffeine.Expiry instance,
@@ -13,39 +13,7 @@
   ([ttl fade ^Expiry cache-expiry]
    (create-expiry {} ttl fade cache-expiry))
   ([conf ttl fade ^Expiry cache-expiry]
-   (let [ttl-default (some-> ttl (Durations/nanos))
-         read-default (some-> fade (Durations/nanos))
-         write-default (Math/min (long (or ttl-default Long/MAX_VALUE))
-                                 (long (or read-default Long/MAX_VALUE)))]
-     (reify com.github.benmanes.caffeine.cache.Expiry
-       (expireAfterCreate [this k v current-time]
-         (if (instance? SpecialPromise v)
-           Long/MAX_VALUE
-           (.expireAfterUpdate this k v current-time Long/MAX_VALUE)))
-       (expireAfterUpdate [this k v current-time current-duration]
-         (if (instance? SpecialPromise v)
-           Long/MAX_VALUE
-           (let [args (.getArgs ^CacheKey k)
-                 val (b/unwrap-meta v)]
-             (if-let [ret (or (.ttl cache-expiry conf args val)
-                              (.fade cache-expiry conf args val))]
-               (Durations/nanos ret)
-               write-default))))
-       (expireAfterRead [this k v current-time current-duration]
-         (if (instance? SpecialPromise v)
-           current-duration
-           (let [args (.getArgs ^CacheKey k)
-                 val (b/unwrap-meta v)]
-             (if-let [ret (.fade cache-expiry conf args val)]
-               (Durations/nanos ret)
-               (if read-default
-                  (if (.ttl cache-expiry conf args val)
-                    ;; Entry has a custom TTL and no custom fade: do not extend past its TTL.
-                    (Math/min (long read-default) current-duration)
-                    ;; Variable expiry tracks one deadline per entry. Refreshing the default
-                    ;; fade can extend expiry past the original cache-level TTL.
-                    (long read-default))
-                 current-duration)))))))))
+   (VariableExpiry. conf ttl fade cache-expiry)))
 
 (defn ^Caffeine conf->builder
   "Creates and configures common parameters on the builder."
@@ -97,6 +65,13 @@
   (when (instance? CaffeineCache_ cache)
     (.toData ^CaffeineCache_ cache)))
 
+(defn- load-into-caffeine! [^CaffeineCache_ cache data-map]
+  (when (some? data-map)
+    (when-not (instance? java.util.Map data-map)
+      (throw (IllegalArgumentException. "load-data expects a map or nil")))
+    (.loadData cache data-map))
+  cache)
+
 (defn load-data
   "Load a map of exported entries into a Caffeine or Lite cache and return the cache.
    Nil data is treated as empty. A no-op cache ignores the input.
@@ -107,11 +82,5 @@
   [cache data-map]
   (cond
     (identical? cache b/no-cache) cache
-    (instance? CaffeineCache_ cache)
-    (do
-      (when (some? data-map)
-        (when-not (instance? java.util.Map data-map)
-          (throw (IllegalArgumentException. "load-data expects a map or nil")))
-        (.loadData ^CaffeineCache_ cache data-map))
-      cache)
+    (instance? CaffeineCache_ cache) (load-into-caffeine! cache data-map)
     :else (throw (IllegalArgumentException. "load-data expects a Caffeine, Lite, or no-op cache"))))

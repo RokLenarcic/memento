@@ -225,24 +225,23 @@ public final class InvalidationTimeline {
         return updated;
     }
 
+    private static boolean containsAny(Set<?> haystack, Set<?> needles) {
+        for (Object id : needles) {
+            if (haystack.contains(id)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean intersects(Set<?> startedIds, Set<?> ids) {
         if (startedIds.isEmpty() || ids.isEmpty()) {
             return false;
         }
         if (ids instanceof PersistentHashSet && startedIds.size() <= ids.size()) {
-            for (Object id : startedIds) {
-                if (ids.contains(id)) {
-                    return true;
-                }
-            }
-        } else {
-            for (Object id : ids) {
-                if (startedIds.contains(id)) {
-                    return true;
-                }
-            }
+            return containsAny(ids, startedIds);
         }
-        return false;
+        return containsAny(startedIds, ids);
     }
 
     private static final class Node implements Operation {

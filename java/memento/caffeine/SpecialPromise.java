@@ -65,6 +65,17 @@ public class SpecialPromise {
         return false;
     }
 
+    private static Object unwrapResult(Object r) {
+        if (r instanceof AltResult) {
+            Throwable x = ((AltResult) r).value;
+            if (x == null) {
+                return null;
+            }
+            throw Util.sneakyThrow(x);
+        }
+        return r == null ? EntryMeta.absent : r;
+    }
+
     Object await(Object stackOverflowContext) {
         if (thread == Thread.currentThread()) {
             throw new StackOverflowError("Recursive load on key: " + stackOverflowContext);
@@ -76,17 +87,7 @@ public class SpecialPromise {
                 throw Util.sneakyThrow(e);
             }
         }
-        Object r = result;
-        if (r instanceof AltResult) {
-            Throwable x = ((AltResult) r).value;
-            if (x == null) {
-                return null;
-            } else {
-                throw Util.sneakyThrow(x);
-            }
-        } else {
-            return r == null ? EntryMeta.absent : r;
-        }
+        return unwrapResult(result);
     }
 
     // Returns true if no segment, cache, or result-derived secondary-ID invalidation

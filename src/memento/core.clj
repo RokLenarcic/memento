@@ -332,6 +332,20 @@
    ::multi/cache cache
    ::multi/upstream upstream})
 
+(defn- valid-if-cached-bindings? [bindings]
+  (and (vector? bindings) (= 2 (count bindings))))
+
+(defn- valid-if-cached-call? [cache-call]
+  (and (seq? cache-call) (boolean (seq cache-call))))
+
+(defn- parse-if-cached-binding [bindings]
+  (cond
+    (not (valid-if-cached-bindings? bindings))
+    (throw (IllegalArgumentException. "if-cached requires a binding vector with exactly two forms"))
+    (not (valid-if-cached-call? (second bindings)))
+    (throw (IllegalArgumentException. "if-cached requires a function call as the second binding form"))
+    :else bindings))
+
 (defmacro if-cached
   "Like if-let, but then clause is executed if the call in the binding is cached, with the binding symbol
   being bound to the cached value.
@@ -342,16 +356,12 @@
   ([bindings then]
    `(if-cached ~bindings ~then nil))
   ([bindings then else]
-   (when-not (and (vector? bindings) (= 2 (count bindings)))
-     (throw (IllegalArgumentException. "if-cached requires a binding vector with exactly two forms")))
-   (let [[form cache-call] bindings]
-     (when-not (and (seq? cache-call) (seq cache-call))
-       (throw (IllegalArgumentException. "if-cached requires a function call as the second binding form")))
-     (let [[f & arg-forms] cache-call]
-       `(if-let [^memento.mount.IMountPoint mnt# (mount/mount-point ~f)]
-          (let [cached# (.ifCached mnt# ~(when arg-forms `(list ~@arg-forms)))]
-            (if (identical? cached# base/absent)
-              ~else
-              (let [~form cached#] ~then)))
-          (throw (ex-info (str "Function " ~(pr-str f) " is not a cached function")
-                          {:form '~cache-call})))))))
+   (let [[form cache-call] (parse-if-cached-binding bindings)
+         [f & arg-forms] cache-call]
+     `(if-let [^memento.mount.IMountPoint mnt# (mount/mount-point ~f)]
+        (let [cached# (.ifCached mnt# ~(when arg-forms `(list ~@arg-forms)))]
+          (if (identical? cached# base/absent)
+            ~else
+            (let [~form cached#] ~then)))
+        (throw (ex-info (str "Function " ~(pr-str f) " is not a cached function")
+                        {:form '~cache-call}))))))

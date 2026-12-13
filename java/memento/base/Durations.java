@@ -21,23 +21,31 @@ public class Durations {
             Keyword.intern("h"), TimeUnit.HOURS,
             Keyword.intern("d"), TimeUnit.DAYS);
 
-    private static long parseAmount(Object amtObj, Object original) {
-        if (amtObj instanceof BigInt || amtObj instanceof BigInteger) {
-            BigInteger amount = amtObj instanceof BigInt
-                    ? ((BigInt) amtObj).toBigInteger()
-                    : (BigInteger) amtObj;
-            if (amount.signum() < 0) {
-                throw new IllegalArgumentException("Duration cannot be negative: " + original);
-            }
-            if (amount.compareTo(MAX_AMOUNT) > 0) {
-                throw new IllegalArgumentException("Duration amount exceeds Long.MAX_VALUE: " + original);
-            }
-            return amount.longValue();
+    private static long parseBigAmount(BigInteger amount, Object original) {
+        if (amount.signum() < 0) {
+            throw new IllegalArgumentException("Duration cannot be negative: " + original);
         }
-        if (!(amtObj instanceof Long
-                || amtObj instanceof Integer
-                || amtObj instanceof Short
-                || amtObj instanceof Byte)) {
+        if (amount.compareTo(MAX_AMOUNT) > 0) {
+            throw new IllegalArgumentException("Duration amount exceeds Long.MAX_VALUE: " + original);
+        }
+        return amount.longValue();
+    }
+
+    private static boolean isFixedInteger(Object o) {
+        if (o instanceof Long || o instanceof Integer) {
+            return true;
+        }
+        return o instanceof Short || o instanceof Byte;
+    }
+
+    private static long parseAmount(Object amtObj, Object original) {
+        if (amtObj instanceof BigInt) {
+            return parseBigAmount(((BigInt) amtObj).toBigInteger(), original);
+        }
+        if (amtObj instanceof BigInteger) {
+            return parseBigAmount((BigInteger) amtObj, original);
+        }
+        if (!isFixedInteger(amtObj)) {
             throw new IllegalArgumentException("Duration amount must be an integer, got: " + original);
         }
         long amt = ((Number) amtObj).longValue();
@@ -47,23 +55,40 @@ public class Durations {
         return amt;
     }
 
+    private static TimeUnit parseTimeUnit(Object unitKey) {
+        TimeUnit unit = unitKey == null ? null : timeunits.get(unitKey);
+        if (unit == null) {
+            throw new IllegalArgumentException(
+                    "Unknown time unit: " + unitKey + ", expected one of " + timeunits.keySet());
+        }
+        return unit;
+    }
+
+    private static ISeq asSeqOrNull(Object o) {
+        if (o instanceof ISeq) {
+            return (ISeq) o;
+        }
+        return o instanceof Seqable ? ((Seqable) o).seq() : null;
+    }
+
+    private static boolean isPair(ISeq s) {
+        if (s == null) {
+            return false;
+        }
+        ISeq second = s.next();
+        return second != null && second.next() == null;
+    }
+
     private static long convert(Object o, boolean toNanos) {
         if (o instanceof Number) {
             long amt = parseAmount(o, o);
             return toNanos ? TimeUnit.SECONDS.toNanos(amt) : TimeUnit.SECONDS.toMillis(amt);
         }
-        if (o instanceof ISeq || o instanceof Seqable) {
-            ISeq s = o instanceof ISeq ? (ISeq) o : ((Seqable) o).seq();
-            if (s != null && s.next() != null && s.next().next() == null) {
-                long amt = parseAmount(s.first(), o);
-                Object unitKey = s.next().first();
-                TimeUnit unit = unitKey == null ? null : timeunits.get(unitKey);
-                if (unit == null) {
-                    throw new IllegalArgumentException(
-                            "Unknown time unit: " + unitKey + ", expected one of " + timeunits.keySet());
-                }
-                return toNanos ? unit.toNanos(amt) : unit.toMillis(amt);
-            }
+        ISeq s = asSeqOrNull(o);
+        if (isPair(s)) {
+            long amt = parseAmount(s.first(), o);
+            TimeUnit unit = parseTimeUnit(s.next().first());
+            return toNanos ? unit.toNanos(amt) : unit.toMillis(amt);
         }
         throw new IllegalArgumentException(
                 "Invalid duration: " + o + ", expected a non-negative integer (seconds) or [amount unit]");
