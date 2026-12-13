@@ -5,7 +5,8 @@
             [memento.core :as m]
             [memento.config :as mc]
             [memento.caffeine :refer :all]
-            [memento.caffeine.config :as mcc])
+            [memento.caffeine.config :as mcc]
+            [memento.test-support :refer [await-load call-in-background]])
   (:import (com.github.benmanes.caffeine.cache RemovalCause)
            (java.lang.ref Reference)
            (java.util AbstractMap ArrayList HashSet)
@@ -97,7 +98,6 @@
         calls (atom 0)
         started (promise)
         release (promise)
-        joiner-thread (promise)
         f (m/memo (fn []
                     (let [call (swap! calls inc)]
                       (when (= call 1)
@@ -108,16 +108,8 @@
         loader (future (f))]
     (try
       (is (true? (deref started 5000 :timeout)))
-      (let [joiner (future (deliver joiner-thread (Thread/currentThread)) (f))
-            thread (deref joiner-thread 5000 nil)
-            deadline (+ (System/nanoTime) 5000000000)
-            awaiting? #(and thread (some (fn [^StackTraceElement frame]
-                                           (and (= "memento.caffeine.SpecialPromise" (.getClassName frame))
-                                                (= "await" (.getMethodName frame))))
-                                         (.getStackTrace ^Thread thread)))]
-        (while (and (not (awaiting?)) (< (System/nanoTime) deadline))
-          (Thread/sleep 1))
-        (is (some? (awaiting?)))
+      (let [[joiner-thread joiner] (call-in-background f)]
+        (is (await-load joiner-thread))
         (reset! now 2)
         (deliver release true)
         (is (= [1 1 1 {}] [(deref loader 5000 :timeout) (deref joiner 5000 :timeout) @calls (m/as-map f)])))

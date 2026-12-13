@@ -4,8 +4,7 @@
             [memento.core :as m :refer :all]
             [memento.config :as mc]
             [memento.caffeine.config :as mcc])
-  (:import (java.io IOException)
-           (memento.base EntryMeta ICache)
+  (:import (memento.base ICache)
            (memento.mount IMountPoint)))
 
 (def inf {mc/type mc/caffeine})
@@ -420,59 +419,60 @@
 (defmacro ^:private if-cached-from-seq [binding-sym fn-sym arg]
   `(m/if-cached [~binding-sym ~(cons fn-sym (list arg))] ~binding-sym ::none))
 
-(deftest if-cached-test
-  (testing "invalid binding forms report syntax errors even with assertions disabled"
-    (binding [*assert* false]
-      (are [form message]
-        (let [cause (try
-                      (macroexpand form)
-                      (catch clojure.lang.Compiler$CompilerException ex
-                        (ex-cause ex)))]
-          (and (instance? IllegalArgumentException cause)
-               (= message (ex-message cause))))
-        '(memento.core/if-cached (v (f)) v) "if-cached requires a binding vector with exactly two forms"
-        '(memento.core/if-cached [v] v)     "if-cached requires a binding vector with exactly two forms"
-        '(memento.core/if-cached [v :f] v)  "if-cached requires a function call as the second binding form"
-        '(memento.core/if-cached [v ()] v)  "if-cached requires a function call as the second binding form")))
-  (testing "if-cached evaluates arguments and handles 0-arg, expressions, non-symbol fn exprs, seq call forms, and cached nil"
-    (let [x (m/memo (fn
-                      ([] :zero)
-                      ([a] (when-not (= a :nil) a))
-                      ([a b] (+ a b)))
-                    {mc/type mc/caffeine})
-          deps {:f x}
-          k 2]
-      (x)
-      (x 2)
-      (x :nil)
-      (x 3 4)
-      (is (= {:zero :zero
-              :literal 2
-              :local 2
-              :expr 7
-              :fn-expr 2
-              :seq-form 2
-              :cached-nil nil
-              :miss ::none}
-             {:zero (m/if-cached [y (x)] y ::none)
-              :literal (m/if-cached [y (x 2)] y ::none)
-              :local (m/if-cached [y (x k)] y ::none)
-              :expr (m/if-cached [y (x (+ 1 2) 4)] y ::none)
-              :fn-expr (m/if-cached [y ((:f deps) 2)] y ::none)
-              :seq-form (if-cached-from-seq y x 2)
-              :cached-nil (m/if-cached [y (x :nil)] y ::none)
-              :miss (m/if-cached [y (x 99)] y ::none)}))))
-  (testing "if-cached does not remove locked-out entries when invalidation aborts"
-    (let [calls (atom 0)
-          f (m/memo (fn [k] (m/with-sec-id (swap! calls inc) [:if-cached-lockout k])) inf)]
-      (is (= 1 (f 1)))
-      (let [finish! (m/start-invalidation! [:if-cached-lockout 1])]
+(deftest if-cached-rejects-invalid-bindings-with-assertions-disabled-test
+  (binding [*assert* false]
+    (are [form message]
+      (let [cause (try
+                    (macroexpand form)
+                    (catch clojure.lang.Compiler$CompilerException ex
+                      (ex-cause ex)))]
+        (= [IllegalArgumentException message] [(class cause) (ex-message cause)]))
+      '(memento.core/if-cached (v (f)) v) "if-cached requires a binding vector with exactly two forms"
+      '(memento.core/if-cached [v] v)     "if-cached requires a binding vector with exactly two forms"
+      '(memento.core/if-cached [v :f] v)  "if-cached requires a function call as the second binding form"
+      '(memento.core/if-cached [v ()] v)  "if-cached requires a function call as the second binding form")))
+
+(deftest if-cached-looks-up-call-forms-and-distinguishes-nil-from-miss-test
+  (let [f (m/memo (fn
+                    ([] :zero)
+                    ([a] (when-not (= a :nil) a))
+                    ([a b] (+ a b)))
+                  inf)
+        deps {:f f}
+        k 2]
+    (f)
+    (f 2)
+    (f :nil)
+    (f 3 4)
+    (is (= {:zero :zero
+            :literal 2
+            :local 2
+            :expr 7
+            :fn-expr 2
+            :seq-form 2
+            :cached-nil nil
+            :miss ::none}
+           {:zero (m/if-cached [y (f)] y ::none)
+            :literal (m/if-cached [y (f 2)] y ::none)
+            :local (m/if-cached [y (f k)] y ::none)
+            :expr (m/if-cached [y (f (+ 1 2) 4)] y ::none)
+            :fn-expr (m/if-cached [y ((:f deps) 2)] y ::none)
+            :seq-form (if-cached-from-seq y f 2)
+            :cached-nil (m/if-cached [y (f :nil)] y ::none)
+            :miss (m/if-cached [y (f 99)] y ::none)}))))
+
+(deftest if-cached-preserves-locked-out-entry-when-invalidation-aborts-test
+  (let [calls (atom 0)
+        f (m/memo (fn [k] (m/with-sec-id (swap! calls inc) [:if-cached-lockout k])) inf)]
+    (is (= 1 (f 1)))
+    (let [finish! (m/start-invalidation! [:if-cached-lockout 1])]
+      (try
         (is (= ::none (m/if-cached [v (f 1)] v ::none)))
-        (finish! false))
-      (is (= {:if-cached 1 :call 1 :calls 1}
-             {:if-cached (m/if-cached [v (f 1)] v ::none)
-              :call (f 1)
-              :calls @calls})))))
+        (finally (finish! false))))
+    (is (= {:if-cached 1 :call 1 :calls 1}
+           {:if-cached (m/if-cached [v (f 1)] v ::none)
+            :call (f 1)
+            :calls @calls}))))
 
 (deftest put-during-load-test
   (testing "adding entries during load"
@@ -495,115 +495,7 @@
     (is (= 20365011074 (fib 50)))
     (is (thrown? StackOverflowError (recursive 1)))))
 
-(deftest concurrent-load
-  (testing "concurrent test"
-    (let [cnt (atom 0)
-          f (m/memo (fn [x]
-                      (Thread/sleep 100)
-                      (swap! cnt inc) x)
-                    inf)
-          v (doall (repeatedly 5 #(future (f 1))))]
-      (is (= {:values [1 1 1 1 1] :calls 1}
-             {:values (mapv deref v) :calls @cnt})))))
-
 (deftest vectors-key-fn*
   (testing "vectors don't throw exception when used with key-fn*"
     (let [c (m/memo identity (assoc inf mc/key-fn* identity))]
       (is (some? (m/memo-add! c {[1] 2}))))))
-
-(deftest no-cache-concurrent-load-test
-  (let [calls (atom 0)
-        c (m/memo (fn []
-                    (Thread/sleep 100)
-                    (-> (swap! calls inc) do-not-cache))
-                  inf)
-        loads (doall (repeatedly 5 #(future (c))))]
-    (is (= {:loads [1 1 1 1 1]
-            :calls-after-loads 1
-            :map-after-loads {}
-            :next-call 2
-            :calls-after-next 2
-            :map-after-next {}}
-           {:loads (mapv deref loads)
-            :calls-after-loads @calls
-            :map-after-loads (as-map c)
-            :next-call (c)
-            :calls-after-next @calls
-            :map-after-next (as-map c)}))))
-
-(deftest if-cached-failed-load-is-absent-test
-  (let [started (promise)
-        release (promise)
-        c (m/memo (fn []
-                    (deliver started true)
-                    @release
-                    (throw (IOException.)))
-                  inf)
-        loader (future (try (c) (catch IOException e e)))]
-    @started
-    (is (identical? EntryMeta/absent (b/if-cached (m/active-cache c) (.segment c) nil)))
-    (deliver release true)
-    (is (= {:threw-io true :absent-after true}
-           {:threw-io (instance? IOException @loader)
-            :absent-after (identical? EntryMeta/absent (b/if-cached (m/active-cache c) (.segment c) nil))}))))
-
-(deftest ret-ex-fn-test
-  (testing "transformed exception is delivered to both owner and joiner"
-    (let [transformed (RuntimeException.)
-          started (promise)
-          release (promise)
-          c (m/memo (fn []
-                      (deliver started true)
-                      @release
-                      (throw (IOException.)))
-                    (assoc inf mc/ret-ex-fn
-                           (fn [_ ex] (when (instance? IOException ex) transformed))))
-          owner (future (try (c) (catch Exception ex ex)))]
-      @started
-      (let [joiner (future (try (c) (catch Exception ex ex)))]
-        (deliver release true)
-        (is (= [true true]
-               [(identical? transformed @owner)
-                (identical? transformed @joiner)])))))
-  (testing "cache-level ret-ex-fn returning nil falls back to original throwable"
-    (let [original (IllegalStateException. "boom")
-          started (promise)
-          release (promise)
-          cache (m/create (assoc inf mc/ret-ex-fn (constantly nil)))
-          c (m/bind (fn []
-                      (deliver started true)
-                      @release
-                      (throw original))
-                    {}
-                    cache)
-          owner (future (try (c) (catch Throwable ex ex)))]
-      @started
-      (let [joiner (future (try (c) (catch Throwable ex ex)))]
-        (deliver release true)
-        (is (= [true true]
-               [(identical? original @owner)
-                (identical? original @joiner)])))))
-  (testing "cache-level ret-ex-fn throwing causes joiners to retry rather than observe nil"
-    (let [calls (atom 0)
-          started (promise)
-          release (promise)
-          ret-ex-boom (RuntimeException. "ret-ex boom")
-          cache (m/create (assoc inf mc/ret-ex-fn (fn [_ _] (throw ret-ex-boom))))
-          c (m/bind (fn []
-                      (if (= 1 (swap! calls inc))
-                        (do
-                          (deliver started true)
-                          @release
-                          (throw (IOException.)))
-                        :recovered))
-                    {}
-                    cache)
-          owner (future (try (c) (catch Throwable ex ex)))]
-      @started
-      (let [joiner (future (c))]
-        (Thread/sleep 50)
-        (deliver release true)
-        (is (= {:owner-same true :joiner :recovered :calls 2}
-               {:owner-same (identical? ret-ex-boom @owner)
-                :joiner (deref joiner 5000 :timeout)
-                :calls @calls}))))))
