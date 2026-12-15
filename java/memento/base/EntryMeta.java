@@ -1,5 +1,6 @@
 package memento.base;
 
+import clojure.lang.IFn;
 import clojure.lang.ISeq;
 import clojure.lang.IPersistentSet;
 import clojure.lang.PersistentHashSet;
@@ -49,6 +50,14 @@ public class EntryMeta {
             }
         }
         return of(metadata.getV(), original.isNoCache() || metadata.isNoCache(), ids);
+    }
+
+    public static Object transform(IFn retFn, ISeq args, Object result) {
+        if (!(result instanceof EntryMeta)) {
+            return retFn.invoke(args, result);
+        }
+        EntryMeta original = (EntryMeta) result;
+        return merge(original, retFn.invoke(args, original.getV()));
     }
 
     protected final Object v;

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 3.1.108
+
+- Fix a race where an overlapping secondary-ID invalidation could complete during a cache
+  hit or `if-cached` probe and still allow the old entry to be returned.
+- Mount-level `mc/ret-fn` now receives unwrapped values and preserves secondary IDs and
+  `do-not-cache` annotations.
+- Multi-cache `if-cached` no longer exposes untransformed upstream entries when the local
+  tier transforms values.
+- `mc/bind-mode :keep` no longer applies seeds to the existing cached function.
+- Document that per-key invalidation cannot retry loads whose promises were already
+  evicted by the cache policy.
+
 ## 3.1.104
 
 - Added public `memento.mount/mount-conf` and `memento.mount/shared-conf` hierarchy

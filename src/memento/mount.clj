@@ -6,7 +6,7 @@
             [memento.config :as config])
   (:import (clojure.lang AFn IFn MultiFn RestFn)
            (java.lang.ref Cleaner)
-           (memento.base ICache Segment)
+           (memento.base EntryMeta ICache Segment)
            (memento.mount Cached CachedFn CachedMultiFn IMountPoint)))
 
 (def ^:dynamic *caches* "Contains thread-local map of mount point to scoped cache override, or nil." nil)
@@ -98,14 +98,14 @@
 
 (defn- wrap-ret-and-ex [f ret-fn ret-ex-fn]
   (fn [& args]
-    (try (ret-fn args (invoke-fn f args))
+    (try (EntryMeta/transform ret-fn args (invoke-fn f args))
          (catch Throwable t (throw ^Throwable (or (ret-ex-fn args t) t))))))
 
 (defn wrap-fn
   [f ret-fn ret-ex-fn]
   (cond
     (and ret-fn ret-ex-fn) (wrap-ret-and-ex f ret-fn ret-ex-fn)
-    ret-fn (fn [& args] (ret-fn args (invoke-fn f args)))
+    ret-fn (fn [& args] (EntryMeta/transform ret-fn args (invoke-fn f args)))
     ret-ex-fn (wrap-ret-ex f ret-ex-fn)
     :else f))
 
@@ -302,15 +302,15 @@
 
 (defn- bind-fn [f mount-conf cache]
   (let [mount-conf (reify-mount-conf mount-conf)
-        stacking (if (instance? Cached f) (config/bind-mode mount-conf :new) :none)
-        bound (if (= :keep stacking)
-                f
-                (let [target (case stacking
-                               :new (.getOriginalFn ^Cached f)
-                               (:none :stack) f)
-                      cache-mount (create-mount target cache mount-conf)]
-                  (wrap-cached f mount-conf cache-mount (register-reload-guard cache-mount))))]
-    (seed-mount! bound mount-conf)))
+        stacking (if (instance? Cached f) (config/bind-mode mount-conf :new) :none)]
+    (if (= :keep stacking)
+      f
+      (let [target (case stacking
+                     :new (.getOriginalFn ^Cached f)
+                     (:none :stack) f)
+            cache-mount (create-mount target cache mount-conf)]
+        (seed-mount! (wrap-cached f mount-conf cache-mount (register-reload-guard cache-mount))
+                     mount-conf)))))
 
 (defn bind
   "Bind a cache to a fn or var. Internal function."

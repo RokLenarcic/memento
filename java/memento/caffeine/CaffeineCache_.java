@@ -112,8 +112,12 @@ public class CaffeineCache_ implements ICache {
         return invalidations.lastInvalidation(key.getId());
     }
 
-    private boolean lockedOut(IPersistentSet secIds) {
-        return secondaryIndex && SecondaryIndex.INSTANCE.hasActiveInvalidation(secIds);
+    private InvalidationTimeline.Operation startLookup() {
+        return secondaryIndex ? SecondaryIndex.INSTANCE.startOperation() : null;
+    }
+
+    private boolean isSecondaryInvalidated(InvalidationTimeline.Operation lookupStart, CacheEntry entry) {
+        return secondaryIndex && SecondaryIndex.INSTANCE.isInvalid(lookupStart, entry);
     }
 
     private static BiFunction<Segment, ISeq, CacheKey> buildKeyFn(IFn keyFn) {
@@ -147,6 +151,10 @@ public class CaffeineCache_ implements ICache {
         return conf;
     }
 
+    public boolean hasRetFn() {
+        return retFn != null;
+    }
+
     private static Object entryResult(CacheEntry entry) {
         return entry.hasSecIds() ? entry : entry.getV();
     }
@@ -165,20 +173,12 @@ public class CaffeineCache_ implements ICache {
         return CacheEntry.fromResult(result, epoch);
     }
 
-    private Object transformResult(ISeq args, Object result) {
-        if (!(result instanceof EntryMeta)) {
-            return retFn.invoke(args, result);
-        }
-        EntryMeta original = (EntryMeta) result;
-        return EntryMeta.merge(original, retFn.invoke(args, original.getV()));
-    }
-
     @Override
     public Object cached(Segment segment, ISeq args) {
         return cached(segment, args, null);
     }
 
-    private Object tryFastHit(CacheKey key, Object cached) {
+    private Object tryFastHit(CacheKey key, Object cached, InvalidationTimeline.Operation lookupStart) {
         if (!(cached instanceof CacheEntry)) {
             return RETRY_LOAD;
         }
@@ -189,7 +189,7 @@ public class CaffeineCache_ implements ICache {
         if (!entry.hasSecIds()) {
             return entry.getV();
         }
-        return lockedOut(entry.getSecIds()) ? RETRY_LOAD : entry;
+        return isSecondaryInvalidated(lookupStart, entry) ? RETRY_LOAD : entry;
     }
 
     /**
@@ -198,14 +198,17 @@ public class CaffeineCache_ implements ICache {
      */
     public Object cached(Segment segment, ISeq args, BiFunction<Segment, ISeq, Object> loader) {
         CacheKey key = keyFn.apply(segment, args);
+        InvalidationTimeline.Operation lookupStart = startLookup();
         Object current = delegate.get(key, promiseFactory);
-        Object hit = tryFastHit(key, current);
+        Object hit = tryFastHit(key, current, lookupStart);
         if (hit != RETRY_LOAD) {
             return hit;
         }
         IPersistentSet lockedOutIds = null;
         while (true) {
-            Object acquired = acquireOrResolve(key, current, lockedOutIds);
+            Object acquired = acquireOrResolve(key, current, lookupStart, lockedOutIds);
+            current = null;
+            lookupStart = null;
             if (!(acquired instanceof SpecialPromise)) {
                 return acquired;
             }
@@ -229,7 +232,6 @@ public class CaffeineCache_ implements ICache {
                 promise.releaseResult();
             }
             lockedOutIds = promise.getRejectedLockoutIds();
-            current = null;
         }
     }
 
@@ -254,7 +256,7 @@ public class CaffeineCache_ implements ICache {
 
     private Object finishOwnedLoad(CacheKey key, SpecialPromise promise, ISeq args, Object result) {
         if (retFn != null) {
-            result = transformResult(args, result);
+            result = EntryMeta.transform(retFn, args, result);
         }
         Object published = publishLoad(key, promise, result);
         if (published != RETRY_LOAD) {
@@ -306,12 +308,12 @@ public class CaffeineCache_ implements ICache {
         return RETRY_LOAD;
     }
 
-    private Object resolveSlowEntry(CacheKey key, CacheEntry entry) {
+    private Object resolveSlowEntry(CacheKey key, CacheEntry entry, InvalidationTimeline.Operation lookupStart) {
         if (isInvalidated(key, entry.getWriteEpoch())) {
             delegate.asMap().remove(key, entry);
             return RETRY_LOAD;
         }
-        if (entry.hasSecIds() && lockedOut(entry.getSecIds())) {
+        if (entry.hasSecIds() && isSecondaryInvalidated(lookupStart, entry)) {
             // Leave the entry in place: the lockout may still end without
             // invalidating. Wait it out and re-read rather than reloading blind.
             return RETRY_LOAD;
@@ -324,27 +326,36 @@ public class CaffeineCache_ implements ICache {
             return ((SpecialPromise) current).getRejectedLockoutIds();
         }
         CacheEntry entry = (CacheEntry) current;
-        return !isInvalidated(key, entry.getWriteEpoch()) && entry.hasSecIds() ? entry.getSecIds() : null;
+        return secondaryIndex && !isInvalidated(key, entry.getWriteEpoch()) && entry.hasSecIds()
+                ? entry.getSecIds() : null;
     }
 
-    private Object acquireOrResolve(CacheKey key, Object cached, IPersistentSet lockedOutIds) {
+    private Object acquireOrResolve(CacheKey key, Object cached, InvalidationTimeline.Operation lookupStart,
+                                    IPersistentSet lockedOutIds) {
         Object current = cached;
+        InvalidationTimeline.Operation currentStart = lookupStart;
         while (true) {
             if (current == null) {
                 if (lockedOutIds != null) {
                     awaitLockout(lockedOutIds);
                     lockedOutIds = null;
                 }
+                currentStart = startLookup();
                 current = delegate.get(key, promiseFactory);
             }
-            Object outcome = current instanceof SpecialPromise
-                    ? claimOrAwait(key, (SpecialPromise) current)
-                    : resolveSlowEntry(key, (CacheEntry) current);
+            Object outcome;
+            if (current instanceof SpecialPromise) {
+                currentStart = null;
+                outcome = claimOrAwait(key, (SpecialPromise) current);
+            } else {
+                outcome = resolveSlowEntry(key, (CacheEntry) current, currentStart);
+            }
             if (outcome != RETRY_LOAD) {
                 return outcome;
             }
             lockedOutIds = nextLockout(key, current);
             current = null;
+            currentStart = null;
         }
     }
 
@@ -386,6 +397,7 @@ public class CaffeineCache_ implements ICache {
     @Override
     public Object ifCached(Segment segment, ISeq args) {
         CacheKey key = keyFn.apply(segment, args);
+        InvalidationTimeline.Operation lookupStart = startLookup();
         Object observed = delegate.getIfPresent(key);
         CacheEntry entry = storedEntry(key, observed);
         if (entry == null) {
@@ -394,7 +406,9 @@ public class CaffeineCache_ implements ICache {
             }
             return EntryMeta.absent;
         }
-        return lockedOut(entry.getSecIds()) ? EntryMeta.absent : entryResult(entry);
+        return entry.hasSecIds() && isSecondaryInvalidated(lookupStart, entry)
+                ? EntryMeta.absent
+                : entryResult(entry);
     }
 
     private CacheEntry storedEntry(CacheKey key, Object value) {

@@ -6,7 +6,8 @@
             [memento.test-support :refer [await-load await-parked call-in-background]])
   (:import (java.lang Thread$State)
            (java.util.concurrent Semaphore)
-           (memento.base InvalidationTimeline)))
+           (memento.base InvalidationTimeline)
+           (memento.caffeine Expiry)))
 
 (def ^:private inf {mc/type mc/caffeine})
 
@@ -230,3 +231,55 @@
                [(deref clear 5000 :timeout) (deref interrupted 5000 :timeout)
                 (deref loader 5000 :timeout) @calls (m/as-map f)])))
       (finally (deliver release true)))))
+
+(deftest lookup-overlapping-completed-secondary-invalidation-never-returns-stale-entry-test
+  (doseq [[mode timing invalidate? expected-result expected-calls expected-after]
+          [[:read  :open-before true  :new  2 :new]
+           [:probe :open-before true  :miss 1 :new]
+           [:read  :contained   true  :new  2 :new]
+           [:probe :contained   true  :miss 1 :new]
+           [:read  :contained   false :old  1 :old]
+           [:probe :contained   false :miss 1 :old]]]
+    (testing (str (name mode) " with " (name timing) " invalidation (invalidate?=" invalidate? ")")
+      (let [paused (promise)
+            release (promise)
+            pause? (atom false)
+            calls (atom 0)
+            data (atom :old)
+            sec-id [::lookup-race mode timing invalidate?]
+            expiry (reify Expiry
+                     (ttl [_ _ _ _] 3600)
+                     (fade [_ _ _ _]
+                       (when (compare-and-set! pause? true false)
+                         (deliver paused true)
+                         (deref release 5000 nil))
+                       nil))
+            f (m/memo (fn []
+                        (swap! calls inc)
+                        (m/with-sec-id @data sec-id))
+                      (assoc inf mcc/expiry expiry))]
+        (is (= :old (f)))
+        (let [open-finish! (when (= timing :open-before)
+                             (m/start-invalidation! sec-id))]
+          (try
+            (reset! pause? true)
+            (let [reader (future
+                           (if (= mode :read)
+                             (f)
+                             (m/if-cached [v (f)] v :miss)))]
+              (is (true? (deref paused 5000 :timeout)))
+              (when invalidate?
+                (reset! data :new))
+              (if open-finish!
+                (open-finish! invalidate?)
+                (let [finish! (m/start-invalidation! sec-id)]
+                  (finish! invalidate?)))
+              (deliver release true)
+              (is (= {:result expected-result
+                      :calls-after-reader expected-calls
+                      :next-call expected-after}
+                     {:result (deref reader 5000 :timeout)
+                      :calls-after-reader @calls
+                      :next-call (f)})))
+            (finally
+              (deliver release true))))))))

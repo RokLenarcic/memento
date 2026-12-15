@@ -4,6 +4,8 @@ import clojure.lang.AFn;
 import clojure.lang.IFn;
 import clojure.lang.IPersistentMap;
 import clojure.lang.ISeq;
+import clojure.lang.Keyword;
+import clojure.lang.RT;
 import clojure.lang.RestFn;
 import memento.base.EntryMeta;
 import memento.base.ICache;
@@ -13,30 +15,52 @@ import memento.caffeine.CaffeineCache_;
 import java.util.function.BiFunction;
 
 public final class MultiCache implements ICache {
+    private static final Keyword RET_FN = Keyword.intern("memento.core", "ret-fn");
+
     public enum Strategy { TIERED, CONSULTING, DAISY }
 
     private final ICache cache;
     private final ICache upstream;
     private final IPersistentMap conf;
     private final BiFunction<Segment, ISeq, Object> loader;
+    private final boolean transformsOnLoad;
+    private final boolean probeUpstream;
 
     public MultiCache(ICache cache, ICache upstream, IPersistentMap conf, Strategy strategy) {
         this.cache = cache;
         this.upstream = upstream;
         this.conf = conf;
+        boolean localTransforms = transformsOnLoad(cache);
+        boolean upstreamTransforms = transformsOnLoad(upstream);
         switch (strategy) {
             case TIERED:
                 loader = upstream::cached;
+                transformsOnLoad = localTransforms || upstreamTransforms;
                 break;
             case CONSULTING:
                 loader = this::consultUpstream;
+                transformsOnLoad = localTransforms;
                 break;
             case DAISY:
                 loader = null; // Probe local without loading into it.
+                transformsOnLoad = upstreamTransforms;
                 break;
             default:
                 throw new AssertionError(strategy);
         }
+        // In tiered/consulting caches, local ret-fn transforms upstream values on promotion.
+        // Do not expose raw untransformed upstream entries through ifCached.
+        this.probeUpstream = strategy == Strategy.DAISY || !localTransforms;
+    }
+
+    private static boolean transformsOnLoad(ICache c) {
+        if (c instanceof CaffeineCache_) {
+            return ((CaffeineCache_) c).hasRetFn();
+        }
+        if (c instanceof MultiCache) {
+            return ((MultiCache) c).transformsOnLoad;
+        }
+        return RT.get(c.conf(), RET_FN) != null;
     }
 
     @Override
@@ -84,7 +108,7 @@ public final class MultiCache implements ICache {
     @Override
     public Object ifCached(Segment segment, ISeq args) {
         Object v = cache.ifCached(segment, args);
-        return v == EntryMeta.absent ? upstream.ifCached(segment, args) : v;
+        return v == EntryMeta.absent && probeUpstream ? upstream.ifCached(segment, args) : v;
     }
 
     @Override

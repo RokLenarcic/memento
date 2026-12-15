@@ -59,8 +59,11 @@ public interface ICache {
      * <p>
      * Caffeine-backed implementations mark a resident promise invalid and remove it in the
      * same per-key map operation, so a failed publication can distinguish an explicit clear
-     * from policy eviction. Other backends may signal and clear storage separately, provided
-     * the loader cannot publish the invalidated promise's result.
+     * from policy eviction. If size/TTL policy already evicted the promise before this
+     * per-key clear runs, it is not tracked separately and that uncached load is not retried
+     * (unlike segment, whole-cache, and secondary-ID invalidations). Other backends may signal
+     * and clear storage separately, provided the loader cannot publish the invalidated
+     * promise's result.
      * <p>
      * Note: in-flight loaders may have their thread interrupt flag set as a side
      * effect of this call. Loader paths that catch {@link Throwable} clear the

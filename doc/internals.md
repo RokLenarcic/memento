@@ -48,7 +48,7 @@ On a miss, `CaffeineCache_` installs a `SpecialPromise` via `delegate.get(key, p
 
 ### Segment and Whole-Cache Clears
 
-Each `CaffeineCache_` tracks monotonic `InvalidationClock` epochs for whole-cache clears and per-segment clears (a whole-cache clear drops older segment epochs). Direct clears remove and `invalidate()` resident `SpecialPromise` entries, while epoch checks reject stale loads even if policy eviction already removed their promise from the map.
+Each `CaffeineCache_` tracks monotonic `InvalidationClock` epochs for whole-cache clears and per-segment clears (a whole-cache clear drops older segment epochs). Direct clears remove and `invalidate()` resident `SpecialPromise` entries, while epoch checks reject stale loads even if policy eviction already removed their promise from the map. Per-key clears (`invalidate(segment, args)`) intentionally act only on the resident map entry to avoid per-miss tracking overhead, so they cancel resident promises but do not retry a load whose promise was already evicted by size/TTL policy.
 
 ### Secondary-Index Invalidation and Lockouts
 
@@ -62,12 +62,13 @@ For Caffeine, `SecondaryIndex.INSTANCE` combines:
    A daemon `ReferenceQueue` cleaner removes collected entries. `invalidateIndexed(key, epoch)` removes a resident `CacheEntry` or `SpecialPromise` only when its epoch matches `indexedEpoch`, so stale pointers never evict newer loads.
 2. **A lock-free `InvalidationTimeline`**:
    - Forward-linked chain of transition nodes; appends are serialized on `appendLock`, reads are lock-free. Each node stores active invalidation counts per ID (`activeIds`) and IDs started at that transition (`startedIds`).
+   - Lookups (`cached` and `ifCached`) capture a timeline `Operation` snapshot before reading from Caffeine and validate indexed hits with `timeline.invalidated(lookupStart, secIds)`, preventing a hit from returning a stale entry if a secondary-ID invalidation starts and finishes while the lookup is in progress.
    - Loads capture `tail` (`startOperation()`) in `SpecialPromise` before running `f`.
    - During publication, `publishLoad` registers `IndexedCacheEntry` in `SecondaryIndex` *before* calling `promise.deliver`, then replaces the promise in the map. `deliver` checks `timeline.invalidated(start, secIds)` to catch lockouts that were active at load start or began (even if already ended) during the load. Failed publications clean up their prospective index entries.
 
 #### Waiting Out an Active Lockout
 
-When a cache hit sees `lockedOut(secIds)` (leaving the entry in place in case `finish!(false)` aborts) or a load/joiner is rejected due to secondary IDs, retrying immediately would spin and re-run `f` throughout the writer's transaction. Instead, `CaffeineCache_` calls `InvalidationTimeline.awaitQuiescent(ids)`, parking on `appendLock` until all active lockouts on those IDs end. Waiters are interruptible and enforce a single 1-minute monotonic deadline (unaffected by spurious wakeups) that throws a diagnostic `IllegalStateException` on leaked completions or same-thread self-lockouts.
+When a cache hit sees an overlapping secondary-ID invalidation (leaving the entry in place in case `finish!(false)` aborts) or a load/joiner is rejected due to secondary IDs, retrying immediately would spin and re-run `f` throughout the writer's transaction. Instead, `CaffeineCache_` calls `InvalidationTimeline.awaitQuiescent(ids)`, parking on `appendLock` until all active lockouts on those IDs end. Waiters are interruptible and enforce a single 1-minute monotonic deadline (unaffected by spurious wakeups) that throws a diagnostic `IllegalStateException` on leaked completions or same-thread self-lockouts.
 
 #### Manual Writes and Handoff Boundary
 

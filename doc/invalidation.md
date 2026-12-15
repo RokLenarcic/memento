@@ -183,7 +183,7 @@ Wrap uncacheable results (such as `nil` or HTTP errors) in `m/do-not-cache`, eit
 ### Single-Flight Loads and Overlapping Clears
 
 - **Single load per key**: Concurrent misses for the same key share one in-flight load. If size/TTL policy evicts the in-flight load early, the loader and current waiters still receive its uncached result.
-- **Invalidation during load**: Unlike `Delay`-based memoizers where in-flight callers still receive pre-clear data, key, segment, whole-cache, and secondary-ID invalidations discard overlapping loads so both the loader and waiting callers retry with fresh data (parking first if a secondary-ID lockout is open). Resident in-flight loaders are also interrupted so they can abort early.
+- **Invalidation during load**: Unlike `Delay`-based memoizers where in-flight callers still receive pre-clear data, segment, whole-cache, and secondary-ID invalidations discard overlapping loads even if size/TTL policy already evicted the in-flight promise, so both the loader and waiting callers retry with fresh data (parking first if a secondary-ID lockout is open). Per-key invalidation (`(memo-clear! f args...)`) cancels and retries a resident in-flight load without maintaining a separate per-key tracking table; if policy eviction already removed the promise before the key clear runs, that uncached load is not retried. Resident in-flight loaders are interrupted so they can abort early.
 - **Post-publication boundary**: If an entry is invalidated immediately after publication, the loader or joiners already returning from that load may still observe the value; subsequent calls miss and reload.
 
 See [Internals](internals.md#concurrency-handling) for the epoch and timeline design.

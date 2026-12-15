@@ -22,6 +22,7 @@ Multi-caches combine a local cache with an upstream cache (such as Redis, a shar
 
 - **Invalidation** (`memo-clear!`, `memo-clear-cache!`) clears **upstream first, then local**.
 - **Inspection and manual writes** (`as-map`, `memo-add!`) operate on the local cache only.
+- **Probing (`if-cached`)**: probes the local cache first, then upstream when the local cache does not transform upstream values with a cache-level `mc/ret-fn` (always probes upstream for `m/daisy`).
 - **Metadata propagation**: `do-not-cache` and secondary IDs returned from upstream carry through to the local cache.
 - **Inspecting components**: `memento.multi/delegate` and `memento.multi/upstream` return the local and upstream `ICache` instances of a `MultiCache`.
 

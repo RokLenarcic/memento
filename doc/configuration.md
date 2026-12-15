@@ -158,7 +158,7 @@ Transform arguments into the cache key (`mc/key-fn` receives the argument seq; `
 
 Transform the return value before caching: `(fn [args value] transformed)`. Commonly used to attach `m/do-not-cache` or `m/with-sec-id`.
 
-On Caffeine-backed caches, a cache-level `mc/ret-fn` receives the unwrapped value even if the mount or an upstream cache returned metadata; secondary IDs from both are merged, and `do-not-cache` from either prevents storage.
+Both mount-level `mc/ret-fn` and cache-level `mc/ret-fn` on Caffeine-backed caches receive the unwrapped value even when the function or an upstream cache returned metadata; secondary IDs from both are merged, and `do-not-cache` from either prevents storage.
 
 ```clojure
 (m/defmemo get-user

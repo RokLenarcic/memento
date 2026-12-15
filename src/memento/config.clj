@@ -71,7 +71,7 @@
   It can provide some generic transformation facility, but more importantly, it can wrap specific return
    values in a 'do-not-cache' object, that prevents caching or wrap with secondary IDs.
 
-   A cache-level ret-fn on a Caffeine-backed cache receives the unwrapped value.
+   Mount-level and Caffeine cache-level ret-fn both receive the unwrapped value.
    Existing secondary IDs and do-not-cache annotations carry over to the transformed value."
   :memento.core/ret-fn)
 

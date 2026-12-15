@@ -188,8 +188,8 @@
   (testing "mc/bind-mode :keep, :new, and :stack work with 2-arg memo"
     (let [calls (atom 0)
           base-fn (fn [x] (swap! calls inc) (inc x))
-          f1 (core/memo base-fn {mc/type mc/caffeine})
-          f-keep (core/memo f1 {mc/type mc/caffeine mc/bind-mode :keep})
+          f1 (core/memo base-fn {mc/type mc/caffeine mc/seed {[10] :original}})
+          f-keep (core/memo f1 {mc/type mc/caffeine mc/bind-mode :keep mc/seed {[10] :overwritten [11] :extra}})
           f-new (core/memo f1 {mc/type mc/caffeine mc/bind-mode :new})
           f-stack (core/memo f1 {mc/type mc/caffeine mc/bind-mode :stack})]
       (f-stack 1)
@@ -197,11 +197,13 @@
       ;; Clearing outer stacked cache still hits inner f1 cache
       (let [after-outer-clear (f-stack 1)]
         (is (= {:kept true
+                :keep-seed-untouched [:original :missing]
                 :replaced true
                 :stack-unwrap true
                 :after-outer-clear 2
                 :calls 1}
                {:kept (identical? f1 f-keep)
+                :keep-seed-untouched [(f-keep 10) (core/if-cached [v (f-keep 11)] v :missing)]
                 :replaced (and (not (identical? f1 f-new))
                                (identical? base-fn (core/memo-unwrap f-new)))
                 :stack-unwrap (identical? base-fn (core/memo-unwrap f-stack))
@@ -397,4 +399,33 @@
               :mapped (identical? mapped-ex (try (f-ex :throw) (catch Throwable t t)))
               :nil-fallback (identical? orig-ex (try (f-ex-nil :x) (catch Throwable t t)))
               :both-ok (f-both 2)
-              :both-ret-throws (identical? mapped-ex (try (f-both 1) (catch Throwable t t)))})))))
+              :both-ret-throws (identical? mapped-ex (try (f-both 1) (catch Throwable t t)))})))
+  (testing "mount-level ret-fn receives unwrapped values and preserves EntryMeta annotations"
+    (doseq [with-ex? [false true]]
+      (let [calls (atom 0)
+            extra (when with-ex? {mc/ret-ex-fn (fn [_ e] e)})
+            f-no-cache (core/memo (fn []
+                                    (core/do-not-cache {:value (swap! calls inc)}))
+                                  (merge {mc/type mc/caffeine
+                                          mc/ret-fn (fn [_ m] (:value m))}
+                                         extra))
+            sec-calls (atom 0)
+            f-sec (core/memo (fn [id]
+                               (core/with-sec-id {:id id :n (swap! sec-calls inc)} [::body id]))
+                             (merge {mc/type mc/caffeine
+                                     mc/ret-fn (fn [[id] m]
+                                                 (core/with-sec-id (:n m) [::ret id]))}
+                                    extra))]
+        (let [r1 (f-no-cache)
+              r2 (f-no-cache)
+              no-cache-map (core/as-map f-no-cache)
+              s1 (f-sec 1)
+              _ (core/memo-clear-sec-id! [::body 1])
+              after-body-clear (core/as-map f-sec)
+              s2 (f-sec 1)
+              _ (core/memo-clear-sec-id! [::ret 1])
+              after-ret-clear (core/as-map f-sec)]
+          (is (= {:no-cache [1 2 {}]
+                  :sec [1 {} 2 {}]}
+                 {:no-cache [r1 r2 no-cache-map]
+                  :sec [s1 after-body-clear s2 after-ret-clear]}))))))))

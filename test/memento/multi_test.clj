@@ -203,7 +203,71 @@
           local (m/create (assoc inf-cache mc/ret-fn (fn [_ response] (:status response))))
           up (m/create inf-cache)
           f (m/memo #(m/do-not-cache {:status (swap! calls inc)}) (m/tiered local up))]
-      (is (= [1 2 {} {}] [(f) (f) (as-map local) (as-map up)])))))
+      (is (= [1 2 {} {}] [(f) (f) (as-map local) (as-map up)]))))
+  (testing "if-cached does not expose untransformed upstream values when local has a ret-fn"
+    (are [strategy expected-before-call]
+      (let [up (m/create inf-cache)
+            local (m/create (assoc inf-cache mc/ret-fn (fn [_ response] (:status response))))
+            mount-conf {mc/id ::probe-transform}
+            f (m/memo (fn [_] (throw (AssertionError. "expected an upstream hit")))
+                      mount-conf (strategy local up))
+            up-fn (m/bind identity mount-conf up)]
+        (m/memo-add! up-fn {[1] {:status 200 :body :raw}})
+        (let [before (m/if-cached [v (f 1)] v :miss)
+              loaded (f 1)
+              after (m/if-cached [v (f 1)] v :miss)]
+          (= [expected-before-call (if (= strategy m/daisy) {:status 200 :body :raw} 200)
+              (if (= strategy m/daisy) {:status 200 :body :raw} 200)]
+             [before loaded after])))
+      m/tiered     :miss
+      m/consulting :miss
+      m/daisy      {:status 200 :body :raw})
+    (let [up (m/create inf-cache)
+          mount-conf {mc/id ::nested-probe-transform}
+          up-fn (m/bind identity mount-conf up)
+          make-transforming #(m/create (assoc inf-cache mc/ret-fn (fn [_ response] (:status response))))
+          nested-tiered (m/create (m/tiered (m/create inf-cache) (make-transforming)))
+          nested-consulting (m/create (m/consulting (m/create inf-cache) (make-transforming)))
+          nested-daisy (m/create (m/daisy (m/create inf-cache) (make-transforming)))
+          custom-local (reify ICache
+                         (conf [_] {mc/ret-fn (fn [_ response] (:status response))})
+                         (cached [_ segment args] (:status (apply (.getF segment) args)))
+                         (ifCached [_ _ _] b/absent)
+                         (invalidate [this _] this)
+                         (invalidate [this _ _] this)
+                         (invalidateAll [this] this)
+                         (addEntries [this _ _] this)
+                         (asMap [_] {})
+                         (asMap [_ _] {}))
+          f-nested-tiered (m/memo (fn [_] (throw (AssertionError. "expected an upstream hit")))
+                                  mount-conf (m/tiered nested-tiered up))
+          f-nested-consulting (m/memo (fn [_] (throw (AssertionError. "expected an upstream hit")))
+                                      mount-conf (m/tiered nested-consulting up))
+          f-nested-daisy (m/memo (fn [_] (throw (AssertionError. "expected an upstream hit")))
+                                 mount-conf (m/tiered nested-daisy up))
+          f-custom (m/memo (fn [_] (throw (AssertionError. "expected an upstream hit")))
+                           mount-conf (m/tiered custom-local up))]
+      (m/memo-add! up-fn {[1] {:status 200 :body :raw}})
+      (is (= [[:miss 200 200]
+              [{:status 200 :body :raw} {:status 200 :body :raw} {:status 200 :body :raw}]
+              [:miss 200 200]
+              [:miss 200 :miss]]
+             [(let [before (m/if-cached [v (f-nested-tiered 1)] v :miss)
+                    loaded (f-nested-tiered 1)
+                    after (m/if-cached [v (f-nested-tiered 1)] v :miss)]
+                [before loaded after])
+              (let [before (m/if-cached [v (f-nested-consulting 1)] v :miss)
+                    loaded (f-nested-consulting 1)
+                    after (m/if-cached [v (f-nested-consulting 1)] v :miss)]
+                [before loaded after])
+              (let [before (m/if-cached [v (f-nested-daisy 1)] v :miss)
+                    loaded (f-nested-daisy 1)
+                    after (m/if-cached [v (f-nested-daisy 1)] v :miss)]
+                [before loaded after])
+              (let [before (m/if-cached [v (f-custom 1)] v :miss)
+                    loaded (f-custom 1)
+                    after (m/if-cached [v (f-custom 1)] v :miss)]
+                [before loaded after])])))))
 
 (deftest multi-cache-arity-test
   (let [tiered-f (m/memo (fn [& xs] (vec xs)) (m/tiered inf-cache inf-cache))

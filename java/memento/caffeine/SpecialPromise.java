@@ -16,13 +16,13 @@ import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
  * loads on the same key throw {@link StackOverflowError} instead of deadlocking.
  * <p>
  * The loader thread calls {@link #deliver(Object, long)} at most once. Concurrent invalidation
- * from other threads (via {@link #invalidate()}) is supported
- * and serialized through CAS on {@code result}: only one of {@code deliver}, {@code reject},
- * {@code deliverException}, or {@code invalidate} can publish a terminal value. Once
- * {@code result} has been CAS'd from {@code null} to a terminal value, all subsequent attempts
- * become no-ops. {@code deliver} returns {@code true} only if it actually published the value;
- * if a concurrent {@code invalidate} won the CAS first, {@code deliver} returns {@code false}
- * and the loader is expected to discard the entry.
+ * from other threads (via {@link #invalidate()}) is coordinated on {@code result}:
+ * {@code deliver} CAS-es from {@code null} to the result (or {@code NIL}) and returns {@code true}
+ * only if no overlapping invalidation was observed and it won the CAS. {@code deliverException}
+ * CAS-es from any non-{@code absent} value to an exception wrapper, failing if {@code result} is
+ * already {@code absent}. {@code invalidate} and {@code reject} unconditionally overwrite
+ * {@code result} with {@link EntryMeta#absent} so invalidation or failed publication always wins
+ * before {@link #releaseResult()} wakes joiners.
  */
 public class SpecialPromise {
 
